@@ -230,7 +230,7 @@ func (s *shard[K, V]) unmap(n *node.Node[K, V]) {
 // mode has none to end. Requires mu.
 func (s *shard[K, V]) seal(n *node.Node[K, V]) *node.Item[V] {
 	if s.e.direct {
-		return n.Inline()
+		return n.Item()
 	}
 	return n.Seal()
 }
@@ -240,7 +240,7 @@ func (s *shard[K, V]) sealExpired(n *node.Node[K, V], now int64) *node.Item[V] {
 	if !s.e.direct {
 		return n.SealExpired(now)
 	}
-	if it := n.Inline(); it.IsExpired(now) {
+	if it := n.Item(); it.IsExpired(now) {
 		return it
 	}
 	return nil

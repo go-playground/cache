@@ -34,7 +34,7 @@ func TestInPlaceUpdateMatchesReplacement(t *testing.T) {
 				default:
 					inPlace.Update(n, n, inEvict)
 					old, fresh := reNodes[k], node.New(k, k, h, 1)
-					fresh.Meta.Store(old.Meta.Load())
+					fresh.SetFreq(old.Freq())
 					reNodes[k] = fresh
 					replaced.Update(old, fresh, reEvict)
 				}

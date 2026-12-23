@@ -9,7 +9,7 @@ type EvictFunc[K comparable, V any] func(n *node.Node[K, V])
 // Policy is a single-threaded eviction policy. Every method is only ever called while holding the engine's policy
 // lock, so implementations must not synchronise internally.
 //
-// Policies own node.Node's PolicyList links and its Slot field, and may use Meta. They must not touch InPolicy,
+// Policies own node.Node's PolicyList links and its slot and frequency. They must not touch InPolicy,
 // which the engine manages. Capacity and all accounting are in terms of node.Node.Weight.
 // A node heavier than capacity is never retained: Add and Update evict it immediately.
 type Policy[K comparable, V any] interface {
@@ -38,7 +38,7 @@ type Policy[K comparable, V any] interface {
 // InlineAccessor is optionally implemented by policies which record read hits directly on the read path instead of
 // via the read buffer, such as S3-FIFO.
 //
-// InlineAccess is called concurrently, without the policy lock, and must only touch n.Meta atomically.
+// InlineAccess is called concurrently, without the policy lock, and may only call n's Freq and RaiseFreq.
 // When implemented the engine never calls Access.
 type InlineAccessor[K comparable, V any] interface {
 	InlineAccess(n *node.Node[K, V])

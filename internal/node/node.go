@@ -1,16 +1,22 @@
 // Package node defines the cache entry shared by the table, policies and buffers.
 //
-// Entries are deliberately compact. In the concurrent mode one is K + 48 bytes for the node and V + 8 for its item, which
+// Entries are deliberately compact. In the concurrent mode one is K + 40 bytes for the node and V + 8 for its item, which
 // is separate so that writers can replace a value and its expiry together without locking. In the direct mode it is a
 // single K + V + 48 bytes, so an int→int entry is exactly one 64-byte allocation.
 package node
 
-import (
-	"sync/atomic"
-	"unsafe"
-)
+import "sync/atomic"
 
-const inPolicyBit = 1 << 31
+// MaxFreq is the greatest frequency a node can hold.
+const MaxFreq = 3
+
+// Layout of Node.state.
+const (
+	inPolicyBit = 1 << 31
+	freqShift   = 29
+	freqMask    = MaxFreq << freqShift
+	slotMask    = 1<<freqShift - 1
+)
 
 // Item is a value and when it expires, replaced as one.
 type Item[V any] struct {
@@ -27,11 +33,11 @@ func NewItem[V any](value V, at int64) *Item[V] {
 	return it
 }
 
-// Node is a single cache entry, always allocated as the start of a swappable or an inline, which hold its item.
+// Node is a single cache entry.
 //
-// Key, Hash and Weight are immutable once the node is published to the table. A swappable node's item is replaced by
-// Overwrite, without the shard's mutex, until the node is sealed, which whoever unmaps it does under that mutex. A mapped
-// node is therefore never sealed while the mutex is held, a sealed node never changes again, and no overwrite of one is
+// Key, Hash and Weight are immutable once the node is published to the table. In the concurrent mode its item is
+// replaced by Overwrite, without the shard's mutex, until the node is sealed, which whoever unmaps it does under that
+// mutex. A mapped node is therefore never sealed while the mutex is held, a sealed node never changes again, and no overwrite of one is
 // ever lost.
 type Node[K comparable, V any] struct {
 	Key  K
@@ -42,24 +48,17 @@ type Node[K comparable, V any] struct {
 	// Weight is the entry's weight towards capacity.
 	Weight uint32
 
-	// slot holds the policy owned slot in its low 31 bits and the engine owned in-policy flag in its top bit. Only
-	// accessed under the shard's mutex.
-	slot uint32
+	// state holds the policy owned slot in its low 29 bits, a frequency in the next 2, which unlike the rest may be
+	// raised without the shard's mutex, and the engine owned in-policy flag in its top bit.
+	state atomic.Uint32
 
-	// Meta is policy owned state that may be accessed concurrently, such as S3-FIFO's inline frequency.
-	Meta atomic.Uint32
-}
-
-// swappable is a node of the concurrent mode.
-type swappable[K comparable, V any] struct {
-	Node[K, V]
 	item atomic.Pointer[Item[V]]
 }
 
-// inline is a node of the direct mode.
+// inline is a node of the direct mode together with the item it points to, as one allocation.
 type inline[K comparable, V any] struct {
 	Node[K, V]
-	item Item[V]
+	own Item[V]
 }
 
 // New creates a node holding value, which never expires.
@@ -69,54 +68,46 @@ func New[K comparable, V any](key K, value V, hash uint64, weight uint32) *Node[
 
 // FromItem creates a node holding it.
 func FromItem[K comparable, V any](key K, it *Item[V], hash uint64, weight uint32) *Node[K, V] {
-	n := &swappable[K, V]{Node: Node[K, V]{Key: key, Hash: hash, Weight: weight}}
+	n := &Node[K, V]{Key: key, Hash: hash, Weight: weight}
 	n.item.Store(it)
-	return &n.Node
+	return n
 }
 
-// NewInline creates a node holding its item inline, expiring at the monotonic instant at, 0 meaning never. See Inline.
+// NewInline creates a node allocated together with its item, expiring at the monotonic instant at, 0 meaning never. Its
+// item is changed in place under the shard's mutex, never by Overwrite.
 func NewInline[K comparable, V any](key K, value V, at int64, hash uint64, weight uint32) *Node[K, V] {
-	n := &inline[K, V]{Node: Node[K, V]{Key: key, Hash: hash, Weight: weight}, item: Item[V]{Value: value}}
-	n.item.expiresAt.Store(at)
+	n := &inline[K, V]{Node: Node[K, V]{Key: key, Hash: hash, Weight: weight}, own: Item[V]{Value: value}}
+	n.own.expiresAt.Store(at)
+	n.item.Store(&n.own)
 	return &n.Node
-}
-
-// Inline returns the item of a node made by NewInline, which has no other accessor: calling Inline on any other node,
-// or Item, Overwrite, Seal or SealExpired on this one, corrupts memory. Requires the shard's mutex.
-func (n *Node[K, V]) Inline() *Item[V] {
-	return &(*inline[K, V])(unsafe.Pointer(n)).item
-}
-
-func (n *Node[K, V]) cell() *atomic.Pointer[Item[V]] {
-	return &(*swappable[K, V])(unsafe.Pointer(n)).item
 }
 
 // Item returns the node's current item, or nil once sealed.
 func (n *Node[K, V]) Item() *Item[V] {
-	return n.cell().Load()
+	return n.item.Load()
 }
 
 // Overwrite replaces the node's item with it, reporting false if the node is sealed.
 //
 // Losing the race to another Overwrite counts as success: it is as if this one happened just before the winner.
 func (n *Node[K, V]) Overwrite(it *Item[V]) bool {
-	cur := n.cell().Load()
-	return cur != nil && (n.cell().CompareAndSwap(cur, it) || n.cell().Load() != nil)
+	cur := n.item.Load()
+	return cur != nil && (n.item.CompareAndSwap(cur, it) || n.item.Load() != nil)
 }
 
 // Seal takes the node's item, after which Overwrite fails. It returns nil if already sealed.
 func (n *Node[K, V]) Seal() *Item[V] {
-	return n.cell().Swap(nil)
+	return n.item.Swap(nil)
 }
 
 // SealExpired is Seal only if the node's item has expired at the given monotonic instant, else it returns nil.
 func (n *Node[K, V]) SealExpired(now int64) *Item[V] {
 	for {
-		it := n.cell().Load()
+		it := n.item.Load()
 		if it == nil || !it.IsExpired(now) {
 			return nil
 		}
-		if n.cell().CompareAndSwap(it, nil) {
+		if n.item.CompareAndSwap(it, nil) {
 			return it
 		}
 	}
@@ -142,28 +133,59 @@ func (n *Node[K, V]) SetNext(p *Node[K, V]) {
 	n.next = p
 }
 
-// Slot returns the policy owned slot, a value below 1<<31.
+// Slot returns the policy owned slot.
 func (n *Node[K, V]) Slot() uint32 {
-	return n.slot &^ inPolicyBit
+	return n.state.Load() & slotMask
 }
 
-// SetSlot sets the policy owned slot, which must be below 1<<31.
+// SetSlot sets the policy owned slot, which must be below 1<<29. Only LFU labels grow, to at most one per distinct frequency.
 func (n *Node[K, V]) SetSlot(s uint32) {
-	n.slot = n.slot&inPolicyBit | s
+	n.setState(slotMask, s)
+}
+
+// Freq returns the node's frequency.
+func (n *Node[K, V]) Freq() uint32 {
+	return n.state.Load() & freqMask >> freqShift
+}
+
+// SetFreq sets the node's frequency, at most MaxFreq.
+func (n *Node[K, V]) SetFreq(f uint32) {
+	n.setState(freqMask, f<<freqShift)
+}
+
+// RaiseFreq increments the node's frequency unless it is MaxFreq. It does not require the shard's mutex.
+func (n *Node[K, V]) RaiseFreq() {
+	for {
+		cur := n.state.Load()
+		if cur&freqMask == freqMask || n.state.CompareAndSwap(cur, cur+1<<freqShift) {
+			return
+		}
+	}
 }
 
 // InPolicy reports whether the node is tracked by the policy. Engine owned.
 func (n *Node[K, V]) InPolicy() bool {
-	return n.slot&inPolicyBit != 0
+	return n.state.Load()&inPolicyBit != 0
 }
 
 // SetInPolicy records whether the node is tracked by the policy. Engine owned.
 func (n *Node[K, V]) SetInPolicy(in bool) {
+	var bit uint32
 	if in {
-		n.slot |= inPolicyBit
-		return
+		bit = inPolicyBit
 	}
-	n.slot &^= inPolicyBit
+	n.setState(inPolicyBit, bit)
+}
+
+// setState replaces the bits of mask. It retries only if the frequency was raised meanwhile.
+func (n *Node[K, V]) setState(mask, bits uint32) {
+	for {
+		cur := n.state.Load()
+		next := cur&^mask | bits
+		if cur == next || n.state.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 // ExpiresAt returns the monotonic expiry instant in nanoseconds, 0 meaning never.

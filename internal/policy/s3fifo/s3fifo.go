@@ -20,8 +20,8 @@ const (
 	main
 )
 
-// maxFreq is the saturation point of the per node frequency stored in node.Node.Meta.
-const maxFreq = 3
+// maxFreq is the saturation point of the per node frequency stored in node.Node.
+const maxFreq = node.MaxFreq
 
 // Policy is a weighted S3-FIFO policy. The front of each queue is the newest entry, the back the oldest.
 //
@@ -53,7 +53,7 @@ func (p *Policy[K, V]) Add(n *node.Node[K, V], evict policy.EvictFunc[K, V]) {
 		evict(n)
 		return
 	}
-	n.Meta.Store(0)
+	n.SetFreq(0)
 	if p.ghost.remove(n.Hash) {
 		p.pushFront(n, main)
 	} else {
@@ -70,15 +70,7 @@ func (p *Policy[K, V]) Access(n *node.Node[K, V]) {
 // InlineAccess records a read hit of n by incrementing its frequency, saturating at 3. Safe for concurrent use.
 // Saturated nodes are only loaded, never written, so hot keys do not contend.
 func (p *Policy[K, V]) InlineAccess(n *node.Node[K, V]) {
-	for {
-		f := n.Meta.Load()
-		if f >= maxFreq {
-			return
-		}
-		if n.Meta.CompareAndSwap(f, f+1) {
-			return
-		}
-	}
+	n.RaiseFreq()
 }
 
 // Update replaces old with n in place, n inheriting old's queue and its frequency plus one, then evicts until within
@@ -86,7 +78,7 @@ func (p *Policy[K, V]) InlineAccess(n *node.Node[K, V]) {
 func (p *Policy[K, V]) Update(old, n *node.Node[K, V], evict policy.EvictFunc[K, V]) {
 	p.queue(old.Slot()).Replace(old, n)
 	n.SetSlot(old.Slot())
-	n.Meta.Store(min(maxFreq, old.Meta.Load()+1))
+	n.SetFreq(min(maxFreq, old.Freq()+1))
 	*p.queueWeight(n.Slot()) -= uint64(old.Weight)
 	*p.queueWeight(n.Slot()) += uint64(n.Weight)
 	if p.rejects(n) {
@@ -157,8 +149,8 @@ func (p *Policy[K, V]) evictOne(evict policy.EvictFunc[K, V]) {
 func (p *Policy[K, V]) evictSmall(evict policy.EvictFunc[K, V]) bool {
 	for t := p.small.Back(); t != nil; t = p.small.Back() {
 		p.Remove(t)
-		if t.Meta.Load() > 1 {
-			t.Meta.Store(0)
+		if t.Freq() > 1 {
+			t.SetFreq(0)
 			p.pushFront(t, main)
 			continue
 		}
@@ -177,8 +169,8 @@ func (p *Policy[K, V]) evictSmall(evict policy.EvictFunc[K, V]) bool {
 func (p *Policy[K, V]) evictMain(evict policy.EvictFunc[K, V]) {
 	for budget := maxFreq * p.main.Len(); ; budget-- {
 		t := p.main.Back()
-		if f := t.Meta.Load(); f > 0 && budget > 0 {
-			t.Meta.Store(f - 1)
+		if f := t.Freq(); f > 0 && budget > 0 {
+			t.SetFreq(f - 1)
 			p.main.MoveToFront(t)
 			continue
 		}

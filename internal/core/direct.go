@@ -63,7 +63,7 @@ func (e *Engine[K, V]) getDirect(h uint64, k K) optionext.Option[V] {
 		e.recordMiss()
 		return optionext.None[V]()
 	}
-	it := n.Inline()
+	it := n.Item()
 	if e.expiryMode != expireNever && !e.touch(it) {
 		s.mu.Unlock()
 		e.Notify(e.expire(n))
@@ -82,10 +82,10 @@ func (e *Engine[K, V]) peekDirect(h uint64, k K) optionext.Option[V] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.table.Get(h, k)
-	if n == nil || n.Inline().IsExpired(e.now()) {
+	if n == nil || n.Item().IsExpired(e.now()) {
 		return optionext.None[V]()
 	}
-	return optionext.Some(n.Inline().Value)
+	return optionext.Some(n.Item().Value)
 }
 
 // setDirect maps k to v, updating an existing entry of the same weight in place so no allocation is needed. The
@@ -97,7 +97,7 @@ func (e *Engine[K, V]) setDirect(h uint64, k K, v V) Evictions[K, V] {
 	s.mu.Lock()
 	n := s.table.Get(h, k)
 	if n != nil && n.Weight == w {
-		it := n.Inline()
+		it := n.Item()
 		it.Value = v
 		it.SetExpiresAt(at)
 		s.policy.Update(n, n, s.onEvictFn)

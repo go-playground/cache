@@ -62,7 +62,7 @@ func (s snapshot) equal(o snapshot) bool {
 func queueContents(q *deque.Deque[int, int]) []kf {
 	var keys []kf
 	for n := q.Front(); n != nil; n = n.Next() {
-		keys = append(keys, kf{n.Key, n.Meta.Load()})
+		keys = append(keys, kf{n.Key, n.Freq()})
 	}
 	return keys
 }
@@ -99,8 +99,8 @@ func checkQueue(t testing.TB, p *Policy[int, int], q *deque.Deque[int, int], slo
 			t.Fatalf("node %d prev link asymmetric", n.Key)
 		case n.Slot() != slot:
 			t.Fatalf("node %d slot %d in queue %d", n.Key, n.Slot(), slot)
-		case n.Meta.Load() > maxFreq:
-			t.Fatalf("node %d frequency %d", n.Key, n.Meta.Load())
+		case n.Freq() > maxFreq:
+			t.Fatalf("node %d frequency %d", n.Key, n.Freq())
 		case p.capacity == 0 || uint64(n.Weight) > p.capacity:
 			t.Fatalf("node %d with weight %d retained at capacity %d", n.Key, n.Weight, p.capacity)
 		}
@@ -169,7 +169,7 @@ func TestNewNodesEnterSmallAtFrequencyZero(t *testing.T) {
 	p := New[int, int](10)
 	var r recorder
 	n := mk(1, 1)
-	n.Meta.Store(3)
+	n.SetFreq(3)
 	p.Add(n, r.evict)
 	addAll(p, &r, 2)
 	assertContents(t, p, snapshot{small: []kf{{2, 0}, {1, 0}}})
@@ -238,7 +238,7 @@ func TestFrequencySaturatesAtThree(t *testing.T) {
 	nodes := addAll(p, &r, 1)
 	access(p, nodes[1], 5)
 	p.Access(nodes[1])
-	if f := nodes[1].Meta.Load(); f != 3 {
+	if f := nodes[1].Freq(); f != 3 {
 		t.Fatalf("frequency %d, want 3", f)
 	}
 }
@@ -252,7 +252,7 @@ func TestInlineAccessIsConcurrencySafe(t *testing.T) {
 		wg.Go(func() { access(p, nodes[1], 100) })
 	}
 	wg.Wait()
-	if f := nodes[1].Meta.Load(); f != 3 {
+	if f := nodes[1].Freq(); f != 3 {
 		t.Fatalf("frequency %d, want 3", f)
 	}
 }

@@ -1,6 +1,8 @@
 package node
 
 import (
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -16,10 +18,10 @@ func TestNodeIsCompact(t *testing.T) {
 		name      string
 		got, want uintptr
 	}{
-		{"int node", unsafe.Sizeof(swappable[int, int]{}), 56},
+		{"int node", unsafe.Sizeof(Node[int, int]{}), 48},
 		{"int item", unsafe.Sizeof(Item[int]{}), 16},
 		{"int→int inline", unsafe.Sizeof(inline[int, int]{}), 64},
-		{"string node", unsafe.Sizeof(swappable[string, []byte]{}), 64},
+		{"string node", unsafe.Sizeof(Node[string, []byte]{}), 56},
 		{"[]byte item", unsafe.Sizeof(Item[[]byte]{}), 32},
 		{"string→[]byte inline", unsafe.Sizeof(inline[string, []byte]{}), 88},
 	} {
@@ -31,12 +33,12 @@ func TestNodeIsCompact(t *testing.T) {
 
 func TestInlineNodeHoldsItsItem(t *testing.T) {
 	n := NewInline("k", "v", 10, 1, 2)
-	it := n.Inline()
+	it := n.Item()
 	if n.Key != "k" || n.Hash != 1 || n.Weight != 2 || it.Value != "v" || it.IsExpired(9) || !it.IsExpired(10) {
 		t.Fatalf("unexpected node %+v with item %+v", n, it)
 	}
 	it.Value = "w"
-	if n.Inline().Value != "w" {
+	if n.Item().Value != "w" {
 		t.Fatal("in-place update lost")
 	}
 }
@@ -92,12 +94,12 @@ func TestSlotAndInPolicyAreIndependent(t *testing.T) {
 	if n.Slot() != 7 || !n.InPolicy() {
 		t.Fatalf("slot %d inPolicy %v", n.Slot(), n.InPolicy())
 	}
-	n.SetSlot(1<<31 - 1)
-	if n.Slot() != 1<<31-1 || !n.InPolicy() {
+	n.SetSlot(1<<29 - 1)
+	if n.Slot() != 1<<29-1 || !n.InPolicy() {
 		t.Fatal("setting the slot must not clear the in-policy flag")
 	}
 	n.SetInPolicy(false)
-	if n.Slot() != 1<<31-1 || n.InPolicy() {
+	if n.Slot() != 1<<29-1 || n.InPolicy() {
 		t.Fatal("clearing the in-policy flag must not change the slot")
 	}
 }
@@ -134,5 +136,53 @@ func TestExtendExpiresAtSkipsExtensionsBelowGranularity(t *testing.T) {
 	}
 	if it.ExtendExpiresAt(110, 10); it.ExpiresAt() != 110 {
 		t.Fatalf("expires at %d, want 110", it.ExpiresAt())
+	}
+}
+
+// Readers raise the frequency without the mutex under which the rest of the word changes: neither may undo the other.
+func TestRaisingFrequencyKeepsConcurrentStateChanges(t *testing.T) {
+	for round := range 2000 {
+		n := New(1, 1, 1, 1)
+		var raised atomic.Int32
+		for range MaxFreq {
+			go func() {
+				n.RaiseFreq()
+				raised.Add(1)
+			}()
+		}
+		for s := uint32(0); raised.Load() < MaxFreq; s = (s + 1) % 1000 {
+			if s%100 == 99 {
+				runtime.Gosched() // lets the others run on a single processor
+			}
+			n.SetSlot(s)
+			n.SetInPolicy(s%2 == 0)
+			if n.Slot() != s || n.InPolicy() != (s%2 == 0) {
+				t.Fatalf("round %d: slot %d in policy %v after setting slot %d", round, n.Slot(), n.InPolicy(), s)
+			}
+		}
+		if n.Freq() != MaxFreq {
+			t.Fatalf("round %d: frequency %d after raising it %d times", round, n.Freq(), MaxFreq)
+		}
+	}
+}
+
+func TestInlineNodeIsOneAllocation(t *testing.T) {
+	var n *Node[int, int]
+	if got := testing.AllocsPerRun(100, func() { n = NewInline(1, 2, 3, 4, 5) }); got != 1 {
+		t.Fatalf("%v allocations for %v, want 1", got, n.Key)
+	}
+}
+
+func TestFrequencySaturatesWithoutTouchingOtherState(t *testing.T) {
+	n := New(1, 1, 1, 1)
+	n.SetSlot(1<<29 - 1)
+	for range MaxFreq + 2 {
+		n.RaiseFreq()
+	}
+	if n.Freq() != MaxFreq || n.Slot() != 1<<29-1 || n.InPolicy() {
+		t.Fatalf("frequency %d slot %d in policy %v", n.Freq(), n.Slot(), n.InPolicy())
+	}
+	if n.SetFreq(1); n.Freq() != 1 || n.Slot() != 1<<29-1 {
+		t.Fatalf("frequency %d slot %d", n.Freq(), n.Slot())
 	}
 }
