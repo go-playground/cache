@@ -98,6 +98,16 @@ func (b *Buffer[T]) Drain(fn func(*T)) {
 	}
 }
 
+// DrainWhile is Drain, stopping before any stripe for which more reports false.
+func (b *Buffer[T]) DrainWhile(fn func(*T), more func() bool) {
+	for _, r := range *b.stripes.Load() {
+		if !more() {
+			return
+		}
+		r.drain(fn)
+	}
+}
+
 func (r *ring[T]) drain(fn func(*T)) {
 	h, t := r.head.Load(), r.tail.Load()
 	for ; h != t; h++ {

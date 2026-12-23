@@ -167,3 +167,17 @@ func BenchmarkAddParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestDrainWhileStopsBetweenStripes(t *testing.T) {
+	b := New[int]()
+	x := 1
+	b.Add(&x)
+	n := 0
+	count := func(*int) { n++ }
+	if b.DrainWhile(count, func() bool { return false }); n != 0 {
+		t.Fatalf("drained %d events after being told to stop", n)
+	}
+	if b.DrainWhile(count, func() bool { return true }); n != 1 {
+		t.Fatalf("drained %d events, want 1", n)
+	}
+}

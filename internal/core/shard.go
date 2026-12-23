@@ -49,6 +49,8 @@ type shard[K comparable, V any] struct {
 	onEvictFn policy.EvictFunc[K, V]
 	onSweepFn func(*node.Node[K, V])
 	onReadFn  func(*node.Node[K, V])
+	// unwantedFn reports whether no writer waits for mu.
+	unwantedFn func() bool
 
 	// Everything above is read-only once built and read by every operation; everything below is written under mu. The
 	// padding keeps them on separate cache lines so writers do not invalidate readers' cached copies.
@@ -56,7 +58,9 @@ type shard[K comparable, V any] struct {
 
 	// mu guards every write to the table, the policy and each node's policy links, slot and in-policy flag, and makes
 	// its holder the single consumer of reads. In the direct mode it also guards reads and overwrites.
-	mu        sync.Mutex
+	mu sync.Mutex
+	// waiting counts the writers blocked on mu, which readers must not compete with.
+	waiting   atomic.Int32
 	pending   Evictions[K, V]
 	evictions uint64
 
@@ -108,6 +112,7 @@ func (s *shard[K, V]) init(e *Engine[K, V], cfg Config[K, V], capacity uint64) {
 	s.onEvictFn = s.onEvict
 	s.onSweepFn = s.onSweep
 	s.onReadFn = s.onRead
+	s.unwantedFn = func() bool { return s.waiting.Load() == 0 }
 }
 
 // newTable sizes the table for unweighted caches, whose capacity is an entry count, for capacity up front (see
@@ -162,31 +167,52 @@ func (s *shard[K, V]) trySweep(now int64) Evictions[K, V] {
 	return s.unlockAt(now)
 }
 
-// tryDrainReads applies buffered reads unless mu is taken or another reader is already doing so for any shard, in
-// which case further reads are dropped until a buffer has room. Letting every core drain at once made pure reads up to
-// 3x slower, as cores kept taking policy state from each other.
+// tryDrainReads applies buffered reads unless mu is taken or wanted by a writer, or another reader is already doing so
+// for any shard, in which case further reads are dropped until a buffer has room. Letting every core drain at once made pure reads up to
+// 3x slower, as cores kept taking policy state from each other. Readers of a hot key fill the buffer faster than it
+// drains, so without giving way they would hold mu almost constantly and writers would wait for microseconds.
 func (s *shard[K, V]) tryDrainReads() Evictions[K, V] {
-	if s.e.draining.Load() || !s.e.draining.CompareAndSwap(false, true) {
+	if s.waiting.Load() > 0 || s.e.draining.Load() || !s.e.draining.CompareAndSwap(false, true) {
 		return nil
 	}
 	defer s.e.draining.Store(false)
 	if !s.mu.TryLock() {
 		return nil
 	}
-	s.drainReads()
+	s.reads.DrainWhile(s.onReadFn, s.unwantedFn)
 	return s.unlock()
 }
 
-// lock acquires mu for a write. While reads of the shard do not collide its buffer has a single stripe, which is
-// applied first so that evictions see every earlier access. Once they do collide, writes leave the stripes to the
+// lock acquires mu for a write.
+//
+// While reads of the shard do not collide its buffer has a single stripe, which is applied first so that evictions see every earlier access. Once they do collide, writes leave the stripes to the
 // readers that fill them: visiting every core's stripe under mu made mixed workloads up to 2.7x slower.
 func (s *shard[K, V]) lock() {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		s.waiting.Add(1)
+		s.wait()
+		s.waiting.Add(-1)
+	}
 	if s.reads != nil && s.reads.Stripes() == 1 {
 		s.drainReads()
 	}
 }
 
+// lockSpins is how often a writer retries mu before blocking. It is rarely held for even a microsecond, a fraction of
+// what parking and waking a goroutine costs.
+const lockSpins = 1000
+
+// wait acquires mu, spinning first unless there is a single processor, on which its holder could not proceed.
+func (s *shard[K, V]) wait() {
+	for spins := 0; spins < lockSpins && !s.e.direct; spins++ {
+		if s.mu.TryLock() {
+			return
+		}
+	}
+	s.mu.Lock()
+}
+
+// drainReads applies every buffered read. Requires mu.
 func (s *shard[K, V]) drainReads() {
 	if s.reads != nil {
 		s.reads.Drain(s.onReadFn)
