@@ -52,6 +52,11 @@ func NewConfig[K comparable, V any](capacity uint64, weigher func(K, V) uint32, 
 	return Config[K, V]{capacity: capacity, weigher: weigher, newPolicy: newPolicy}
 }
 
+// Capacity returns the capacity of the whole cache, of which each policy may manage only a part.
+func (c *Config[K, V]) Capacity() uint64 {
+	return c.capacity
+}
+
 // ExpireAfterWrite expires entries d after they were last written. d <= 0 disables expiry.
 func (c *Config[K, V]) ExpireAfterWrite(d time.Duration) {
 	c.setTTL(expireAfterWrite, d)

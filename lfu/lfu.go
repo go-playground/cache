@@ -96,5 +96,14 @@ func (b *Builder[K, V]) Build() *cache.Cache[K, V] {
 }
 
 func (b *Builder[K, V]) newPolicy(capacity uint64) policy.Policy[K, V] {
-	return plfu.New[K, V](capacity, b.agingEvery)
+	return plfu.New[K, V](capacity, agingShare(b.agingEvery, capacity, b.cfg.Capacity()))
+}
+
+// agingShare scales every, a number of reads of the whole cache, to a policy that manages only part of its capacity and
+// so sees only that part of its reads.
+func agingShare(every, part, whole uint64) uint64 {
+	if every == 0 || part == 0 {
+		return every
+	}
+	return max(1, every/max(1, whole/part))
 }
