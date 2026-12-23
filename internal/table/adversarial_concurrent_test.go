@@ -81,11 +81,11 @@ func runAdvReadersDuringGrowth(t *testing.T, tbl *Table[int, int], fam advFamily
 					t.Errorf("counter key lost: %v", n)
 					return
 				}
-				if n.Value < last {
-					t.Errorf("counter went backwards: %d after %d", n.Value, last)
+				if n.Item().Value < last {
+					t.Errorf("counter went backwards: %d after %d", n.Item().Value, last)
 					return
 				}
-				last = n.Value
+				last = n.Item().Value
 			}
 		})
 	}
@@ -168,7 +168,7 @@ func TestAdvRacingInsertsOfSameKeys(t *testing.T) {
 					t.Fatalf("table holds %d keys, want %d", len(got), keys)
 				}
 				for k := range keys {
-					if n := tbl.Get(fam.hash(k), k); n == nil || n != got[k] || n.Value < 0 || n.Value >= workers {
+					if n := tbl.Get(fam.hash(k), k); n == nil || n != got[k] || n.Item().Value < 0 || n.Item().Value >= workers {
 						t.Fatalf("key %d mapped to %v", k, n)
 					}
 				}

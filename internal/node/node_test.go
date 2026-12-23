@@ -7,16 +7,60 @@ import (
 	"github.com/go-playground/cache/v2/internal/conctest"
 )
 
-// TestNodeIsCompact pins the entry size: K + V + 48 bytes, so int→int entries fill exactly one 64-byte allocation.
+// TestNodeIsCompact pins the entry size: K + 48 bytes for the node and V + 8 for its item.
 func TestNodeIsCompact(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("layout pinned for 64-bit platforms")
 	}
-	if got := unsafe.Sizeof(Node[int, int]{}); got != 64 {
-		t.Fatalf("Node[int, int] is %d bytes, want 64", got)
+	if n, it := unsafe.Sizeof(Node[int, int]{}), unsafe.Sizeof(Item[int]{}); n != 56 || it != 16 {
+		t.Fatalf("int→int entry is %d + %d bytes, want 56 + 16", n, it)
 	}
-	if got := unsafe.Sizeof(Node[string, []byte]{}); got != 88 {
-		t.Fatalf("Node[string, []byte] is %d bytes, want 88", got)
+	if n, it := unsafe.Sizeof(Node[string, []byte]{}), unsafe.Sizeof(Item[[]byte]{}); n != 64 || it != 32 {
+		t.Fatalf("string→[]byte entry is %d + %d bytes, want 64 + 32", n, it)
+	}
+}
+
+func TestSealedNodeRejectsOverwrites(t *testing.T) {
+	n := New(1, 1, 1, 1)
+	if !n.Overwrite(NewItem(2, 0)) || n.Item().Value != 2 {
+		t.Fatal("overwrite of a live node must succeed")
+	}
+	if n.SealExpired(1) != nil || n.Item() == nil {
+		t.Fatal("an unexpired node must not be sealed")
+	}
+	if it := n.Seal(); it == nil || it.Value != 2 {
+		t.Fatalf("Seal returned %v, want the last item written", it)
+	}
+	if n.Overwrite(NewItem(3, 0)) || n.Item() != nil || n.Seal() != nil {
+		t.Fatal("a sealed node must stay sealed")
+	}
+}
+
+// Whatever writers race a seal, the item it takes is the last one a successful Overwrite wrote, so an evicted value is
+// always reported and never a replaced one.
+func TestSealTakesTheLastOverwrite(t *testing.T) {
+	const writers = 4
+	for range 5000 {
+		n := New(1, 0, 1, 1)
+		n.item.Load().SetExpiresAt(1)
+		var ok [writers + 1]bool
+		var sealed *Item[int]
+		conctest.Race(t, writers+1, func(w int) {
+			if w == 0 {
+				sealed = n.SealExpired(1)
+				return
+			}
+			ok[w] = n.Overwrite(NewItem(w, 1))
+		})
+		if sealed == nil || n.Item() != nil {
+			t.Fatal("expired node was not sealed")
+		}
+		if v := sealed.Value; v != 0 && !ok[v] {
+			t.Fatalf("sealed value %d, whose Overwrite reported failure", v)
+		}
+		if anyOK := ok[1] || ok[2] || ok[3] || ok[4]; anyOK && sealed.Value == 0 {
+			t.Fatal("a successful Overwrite was lost")
+		}
 	}
 }
 
@@ -38,36 +82,36 @@ func TestSlotAndInPolicyAreIndependent(t *testing.T) {
 }
 
 func TestExpiry(t *testing.T) {
-	n := New(1, 1, 1, 1)
-	if n.IsExpired(1 << 62) {
+	it := NewItem(1, 0)
+	if it.IsExpired(1 << 62) {
 		t.Fatal("expiry 0 means never")
 	}
-	n.SetExpiresAt(10)
-	if n.IsExpired(9) || !n.IsExpired(10) || n.ExpiresAt() != 10 {
+	it.SetExpiresAt(10)
+	if it.IsExpired(9) || !it.IsExpired(10) || it.ExpiresAt() != 10 {
 		t.Fatal("unexpected expiry")
 	}
 }
 
-// Racing readers extend an entry's expiry in any order; the latest instant must win.
+// Racing readers extend an entry's expiry in any order; the latest instant must wiit.
 func TestExtendExpiresAtNeverMovesEarlier(t *testing.T) {
 	const readers = 8
 	for range 5000 {
-		n := New(1, 1, 1, 1)
-		n.SetExpiresAt(1)
-		conctest.Race(t, readers, func(r int) { n.ExtendExpiresAt(int64(10+r), 1) })
-		if at := n.ExpiresAt(); at != 10+readers-1 {
+		it := NewItem(1, 0)
+		it.SetExpiresAt(1)
+		conctest.Race(t, readers, func(r int) { it.ExtendExpiresAt(int64(10+r), 1) })
+		if at := it.ExpiresAt(); at != 10+readers-1 {
 			t.Fatalf("expires at %d, want the latest extension %d", at, 10+readers-1)
 		}
 	}
 }
 
 func TestExtendExpiresAtSkipsExtensionsBelowGranularity(t *testing.T) {
-	n := New(1, 1, 1, 1)
-	n.SetExpiresAt(100)
-	if n.ExtendExpiresAt(109, 10); n.ExpiresAt() != 100 {
-		t.Fatalf("extended to %d by less than the granularity", n.ExpiresAt())
+	it := NewItem(1, 0)
+	it.SetExpiresAt(100)
+	if it.ExtendExpiresAt(109, 10); it.ExpiresAt() != 100 {
+		t.Fatalf("extended to %d by less than the granularity", it.ExpiresAt())
 	}
-	if n.ExtendExpiresAt(110, 10); n.ExpiresAt() != 110 {
-		t.Fatalf("expires at %d, want 110", n.ExpiresAt())
+	if it.ExtendExpiresAt(110, 10); it.ExpiresAt() != 110 {
+		t.Fatalf("expires at %d, want 110", it.ExpiresAt())
 	}
 }

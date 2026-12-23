@@ -1,10 +1,10 @@
 // Package core is the policy-agnostic concurrent cache engine.
 //
-// An engine is split into shards by key hash, each a table and a policy guarded by one mutex. A write takes its
-// shard's mutex and updates both together, so a node is mapped exactly when the policy tracks it. Reads are lock-free:
-// a table lookup, an expiry check and either an inline atomic access (S3-FIFO) or a lossy buffered read event, which
-// a later write to the shard, or a read finding the buffer full, applies to the policy. No background goroutine is
-// needed.
+// An engine is split into shards by key hash, each a table and a policy guarded by one mutex. Inserting and removing
+// take the shard's mutex and update both together, so a node is mapped exactly when the policy tracks it. Reads, and
+// overwrites that keep an entry's weight, are lock-free: a table lookup, an expiry check, an atomic load or swap of the
+// node's item, and either an inline atomic access (S3-FIFO) or a lossy buffered event, which a later insert into the
+// shard, or an operation finding the buffer full, applies to the policy. No background goroutine is needed.
 //
 // At most one shard is locked at a time, and no user code (weighers, expiry functions, eviction callbacks) ever runs
 // under a shard's mutex.
@@ -37,6 +37,14 @@ type Evicted[K comparable, V any] struct {
 
 // Evictions are notifications collected under a shard's mutex, delivered after it is released.
 type Evictions[K comparable, V any] []Evicted[K, V]
+
+// join appends more, reusing more itself when evs is empty so the common single-batch case allocates nothing extra.
+func (evs Evictions[K, V]) join(more Evictions[K, V]) Evictions[K, V] {
+	if len(evs) == 0 {
+		return more
+	}
+	return append(evs, more...)
+}
 
 // Node is a cache entry prepared by NewNode for InsertIf.
 type Node[K comparable, V any] = node.Node[K, V]
@@ -137,43 +145,42 @@ func (e *Engine[K, V]) GetHashed(h uint64, k K) optionext.Option[V] {
 	if e.direct {
 		return e.getDirect(s, h, k)
 	}
-	n := s.table.Get(h, k)
-	if n == nil {
+	n, it := s.lookup(h, k)
+	if it == nil {
 		e.recordMiss()
 		return optionext.None[V]()
 	}
-	if e.expiryMode != expireNever && !e.touch(n) {
+	if e.expiryMode != expireNever && !e.touch(it) {
 		e.Notify(s.expire(n))
 		e.recordMiss()
 		return optionext.None[V]()
 	}
-	s.recordAccess(n)
+	e.Notify(s.recordAccess(n))
 	e.recordHit()
-	return optionext.Some(n.Value)
+	return optionext.Some(it.Value)
 }
 
 // PeekHashed returns the live value for k without recording an access or statistics.
 func (e *Engine[K, V]) PeekHashed(h uint64, k K) optionext.Option[V] {
 	s := e.shard(h)
 	if e.direct {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		return e.peekDirect(s, h, k)
 	}
-	n := s.table.Get(h, k)
-	if n == nil || n.IsExpired(e.now()) {
+	_, it := s.lookup(h, k)
+	if it == nil || it.IsExpired(e.now()) {
 		return optionext.None[V]()
 	}
-	return optionext.Some(n.Value)
+	return optionext.Some(it.Value)
 }
 
-// touch reports whether n is unexpired, extending its expiry when expiring after access.
-func (e *Engine[K, V]) touch(n *node.Node[K, V]) bool {
+// touch reports whether it is unexpired, extending its expiry when expiring after access.
+func (e *Engine[K, V]) touch(it *node.Item[V]) bool {
 	now := e.now()
-	if n.IsExpired(now) {
+	if it.IsExpired(now) {
 		return false
 	}
 	if e.expiryMode == expireAfterAccess {
-		n.ExtendExpiresAt(addSaturating(now, e.ttl), e.accessGranularity)
+		it.ExtendExpiresAt(addSaturating(now, e.ttl), e.accessGranularity)
 	}
 	return true
 }
@@ -189,9 +196,13 @@ func (e *Engine[K, V]) SetHashed(h uint64, k K, v V) Evictions[K, V] {
 	if e.direct {
 		return e.setDirect(h, k, v)
 	}
-	// Prepared before locking: it allocates and runs user code.
-	n := e.NewNode(h, k, v)
+	w, at := e.weigh(k, v), e.expiry(k, v)
+	it := node.NewItem(v, at)
 	s := e.shard(h)
+	if n := s.table.Get(h, k); n != nil && n.Weight == w && n.Overwrite(it) {
+		return s.recordAccess(n).join(s.trySweep())
+	}
+	n := node.FromItem(k, it, h, w)
 	s.lock()
 	s.put(n)
 	return s.unlock()
@@ -200,11 +211,8 @@ func (e *Engine[K, V]) SetHashed(h uint64, k K, v V) Evictions[K, V] {
 // NewNode prepares an entry, running the user's weigher and expiry function. Kept separate from InsertIf so callers
 // holding their own locks can run user code before acquiring them.
 func (e *Engine[K, V]) NewNode(h uint64, k K, v V) *Node[K, V] {
-	n := node.New(k, v, h, e.weigh(k, v))
-	if e.expiryMode != expireNever {
-		n.SetExpiresAt(e.expiresAt(e.now(), k, v))
-	}
-	return n
+	w, at := e.weigh(k, v), e.expiry(k, v)
+	return node.FromItem(k, node.NewItem(v, at), h, w)
 }
 
 // Mapped returns the node k currently maps to, expired or not, or nil. For use with InsertIf.
@@ -214,22 +222,18 @@ func (e *Engine[K, V]) Mapped(h uint64, k K) *Node[K, V] {
 
 // InsertIf publishes n only if its key still maps to exactly expected (nil meaning absent), as returned by Mapped, and
 // that mapping is absent or expired, reporting whether it did. A value computed after a miss therefore never
-// overwrites a live entry: neither a newer write nor, in the direct mode, an expired entry rewritten in place. It
+// overwrites a live entry: neither a newer write nor an expired entry overwritten since. It
 // returns rather than delivers eviction notifications so callers can deliver them after releasing their own locks.
 func (e *Engine[K, V]) InsertIf(expected, n *Node[K, V]) (Evictions[K, V], bool) {
 	s := e.shard(n.Hash)
 	s.lock()
-	if s.table.Get(n.Hash, n.Key) != expected || !e.replaceable(expected) {
+	// Sealing the expired entry first stops a racing Set from reviving it unseen.
+	if s.table.Get(n.Hash, n.Key) != expected || expected != nil && expected.SealExpired(e.now()) == nil {
 		return s.unlock(), false
 	}
 	e.recordSet()
 	s.put(n)
 	return s.unlock(), true
-}
-
-// replaceable reports whether a load may overwrite n, a mapping it captured: only an absent or expired one.
-func (e *Engine[K, V]) replaceable(n *Node[K, V]) bool {
-	return n == nil || (e.expiryMode != expireNever && n.IsExpired(e.now()))
 }
 
 func (e *Engine[K, V]) weigh(k K, v V) uint32 {
@@ -239,7 +243,12 @@ func (e *Engine[K, V]) weigh(k K, v V) uint32 {
 	return max(e.weigher(k, v), 1)
 }
 
-func (e *Engine[K, V]) expiresAt(now int64, k K, v V) int64 {
+// expiry returns when an entry written now expires, 0 meaning never.
+func (e *Engine[K, V]) expiry(k K, v V) int64 {
+	if e.expiryMode == expireNever {
+		return 0
+	}
+	now := e.now()
 	if e.expiryMode != expireCustom {
 		return addSaturating(now, e.ttl)
 	}
@@ -269,6 +278,7 @@ func (e *Engine[K, V]) RemoveHashed(h uint64, k K) {
 	s := e.shard(h)
 	s.lock()
 	if n := s.table.Get(h, k); n != nil {
+		n.Seal()
 		s.drop(n)
 	}
 	e.Notify(s.unlock())

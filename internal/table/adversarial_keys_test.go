@@ -79,7 +79,7 @@ func advExhaustiveIntKeys[K comparable](t *testing.T, values []K) {
 		t.Fatalf("table holds %d keys, want %d", len(got), len(values))
 	}
 	for i, v := range values {
-		if n := tbl.Get(h.Hash(v), v); n == nil || n.Value != i {
+		if n := tbl.Get(h.Hash(v), v); n == nil || n.Item().Value != i {
 			t.Fatalf("Get(%v) = %v", v, n)
 		}
 	}

@@ -12,8 +12,9 @@
 // A cache is split into shards by key, each with its own lock and an equal share of the capacity. How many is chosen
 // once, when the cache is built, from the processors available to the program (GOMAXPROCS) and the capacity:
 //   - With one processor there is one shard, and existing entries are updated in place without allocating.
-//   - With more, small caches still have one shard and larger ones several, so writers rarely contend. Reads are
-//     lock-free, so under contention recency and frequency are approximate.
+//   - With more, small caches still have one shard and larger ones several, so writers rarely contend. Reads,
+//     and overwrites that keep an entry's weight, are lock-free, so under contention recency and frequency are
+//     approximate.
 //
 // Capacity is enforced per shard. As keys spread unevenly, a cache with several shards may evict an entry shortly before
 // it is full, and an entry heavier than one shard's share is not retained. Weighted caches are only split once each

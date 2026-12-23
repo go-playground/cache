@@ -253,7 +253,7 @@ func TestGrowthRetainsAllEntries(t *testing.T) {
 	}
 	for i := range keys {
 		n := tbl.Get(hashOf(i), i)
-		if n == nil || n.Value != i {
+		if n == nil || n.Item().Value != i {
 			t.Fatalf("Get(%d) = %v after growth", i, n)
 		}
 	}
@@ -377,7 +377,7 @@ func TestBoundedGrowthStopsExactlyAtCapacity(t *testing.T) {
 		t.Fatalf("buckets = %d, want exactly %d", got, want)
 	}
 	for i := range 2 * capacity {
-		if n := tbl.Get(maphash.Comparable(seed, i), i); n == nil || n.Value != i {
+		if n := tbl.Get(maphash.Comparable(seed, i), i); n == nil || n.Item().Value != i {
 			t.Fatalf("key %d lost across bounded growth", i)
 		}
 	}
@@ -396,7 +396,7 @@ func TestNonDoublingGrowthWithCollidingHashes(t *testing.T) {
 			tbl.Store(node.New(i, i, hash(i), 1))
 		}
 		for i := range 5000 {
-			if n := tbl.Get(hash(i), i); n == nil || n.Value != i {
+			if n := tbl.Get(hash(i), i); n == nil || n.Item().Value != i {
 				t.Fatalf("%s: key %d lost", name, i)
 			}
 		}
@@ -446,7 +446,7 @@ func TestChurnDoesNotGrowChains(t *testing.T) {
 		t.Fatalf("buckets grew from %d to %d under churn", filled, churned)
 	}
 	for k := 19 * capacity; k < 20*capacity; k++ {
-		if n := tbl.Get(hash(k), k); n == nil || n.Value != k {
+		if n := tbl.Get(hash(k), k); n == nil || n.Item().Value != k {
 			t.Fatalf("key %d lost", k)
 		}
 	}

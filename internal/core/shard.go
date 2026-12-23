@@ -4,6 +4,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-playground/cache/v2/internal/node"
@@ -54,14 +55,14 @@ type shard[K comparable, V any] struct {
 	_ [xruntime.CacheLine]byte
 
 	// mu guards every write to the table, the policy and each node's policy links, slot and in-policy flag, and makes
-	// its holder the single consumer of reads. In the direct mode it also guards reads and in-place value updates.
+	// its holder the single consumer of reads. In the direct mode it also guards reads and overwrites.
 	mu        sync.Mutex
 	pending   Evictions[K, V]
 	evictions uint64
 
 	now          int64
 	sweepCursor  uint64
-	nextSweep    int64
+	nextSweep    atomic.Int64
 	sweepSeen    int
 	sweepExpired int
 
@@ -120,15 +121,45 @@ func newTable[K comparable, V any](cfg Config[K, V], capacity uint64, shards int
 	return table.NewUnsynchronized[K, V](min(bound, maxReservedEntries/shards), bound)
 }
 
-// recordAccess records a read of n without waiting for any lock.
-func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) {
+// lookup returns the node mapped to k and its item, or nil and nil. Only when the node was sealed after being found does
+// it lock, to see what replaced it.
+func (s *shard[K, V]) lookup(h uint64, k K) (*node.Node[K, V], *node.Item[V]) {
+	n := s.table.Get(h, k)
+	if n == nil {
+		return nil, nil
+	}
+	if it := n.Item(); it != nil {
+		return n, it
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n = s.table.Get(h, k); n == nil {
+		return nil, nil
+	}
+	return n, n.Item()
+}
+
+// recordAccess records a read or overwrite of n without waiting for any lock.
+func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) Evictions[K, V] {
 	if s.inline != nil {
 		s.inline.InlineAccess(n)
-		return
+		return nil
 	}
-	if s.reads.Add(n) == readbuf.Full {
-		s.e.Notify(s.tryDrainReads())
+	if s.reads.Add(n) != readbuf.Full {
+		return nil
 	}
+	evs := s.tryDrainReads()
+	s.reads.Add(n)
+	return evs
+}
+
+// trySweep sweeps if one is due and mu is free, so that a shard which is only ever overwritten still reclaims expired
+// entries.
+func (s *shard[K, V]) trySweep() Evictions[K, V] {
+	if s.e.expiryMode == expireNever || s.e.now() < s.nextSweep.Load() || !s.mu.TryLock() {
+		return nil
+	}
+	return s.unlock()
 }
 
 // tryDrainReads applies buffered reads unless mu is taken or another reader is already doing so for any shard, in
@@ -182,11 +213,13 @@ func (s *shard[K, V]) put(n *node.Node[K, V]) {
 		s.policy.Add(n, s.onEvictFn)
 		return
 	}
+	// Sealed only now that n is mapped, so a reader finding old sealed finds n next.
+	old.Seal()
 	old.SetInPolicy(false)
 	s.policy.Update(old, n, s.onEvictFn)
 }
 
-// drop stops tracking and unmaps n, which must be mapped. Requires mu.
+// drop stops tracking and unmaps n, which must be mapped and just sealed. Requires mu.
 func (s *shard[K, V]) drop(n *node.Node[K, V]) {
 	s.policy.Remove(n)
 	s.unmap(n)
@@ -197,29 +230,37 @@ func (s *shard[K, V]) unmap(n *node.Node[K, V]) {
 	s.table.DeleteNode(n)
 }
 
-// expire reclaims n, which a reader found expired, unless a writer got to it first by unmapping it or, in the direct
-// mode, rewriting it in place. Hot expired keys are thus freed immediately rather than by the sweep, and later reads of
-// them miss without locking.
+// expire reclaims n, which a reader found expired, unless a writer unmapped or overwrote it first. Hot expired keys are
+// thus freed immediately rather than by the sweep, and later reads of them miss without locking.
 func (s *shard[K, V]) expire(n *node.Node[K, V]) Evictions[K, V] {
 	s.lock()
-	if n.InPolicy() && n.IsExpired(s.e.now()) {
-		s.drop(n)
-		s.recordEviction(n, CauseExpired)
-	}
+	s.reclaim(n, s.e.now())
 	return s.unlock()
 }
 
-func (s *shard[K, V]) recordEviction(n *node.Node[K, V], cause Cause) {
+// reclaim evicts n if it is mapped and has expired by now, reporting whether it did. Requires mu.
+func (s *shard[K, V]) reclaim(n *node.Node[K, V], now int64) bool {
+	it := n.SealExpired(now)
+	if it == nil {
+		return false
+	}
+	s.drop(n)
+	s.recordEviction(n, it, CauseExpired)
+	return true
+}
+
+func (s *shard[K, V]) recordEviction(n *node.Node[K, V], it *node.Item[V], cause Cause) {
 	s.evictions++
 	if s.e.onEviction != nil {
-		s.pending = append(s.pending, Evicted[K, V]{Key: n.Key, Value: n.Value, Cause: cause})
+		s.pending = append(s.pending, Evicted[K, V]{Key: n.Key, Value: it.Value, Cause: cause})
 	}
 }
 
 // onEvict handles a node the policy has already unlinked.
 func (s *shard[K, V]) onEvict(n *node.Node[K, V]) {
+	it := n.Seal()
 	s.unmap(n)
-	s.recordEviction(n, CauseSize)
+	s.recordEviction(n, it, CauseSize)
 }
 
 // onRead applies a buffered read, unless n was removed or replaced since.
@@ -231,7 +272,10 @@ func (s *shard[K, V]) onRead(n *node.Node[K, V]) {
 
 // clear removes every entry. Requires mu.
 func (s *shard[K, V]) clear() {
-	s.policy.Clear(s.unmap)
+	s.policy.Clear(func(n *node.Node[K, V]) {
+		n.Seal()
+		s.unmap(n)
+	})
 }
 
 // sweep reclaims expired entries incrementally, Redis style. Expired entries are never returned regardless; sweeping
@@ -239,10 +283,10 @@ func (s *shard[K, V]) clear() {
 // sweepInterval and scan a bounded run of buckets from a persistent cursor, continuing for more rounds only while a
 // round finds at least a quarter of its entries expired.
 func (s *shard[K, V]) sweep() {
-	if s.now < s.nextSweep {
+	if s.now < s.nextSweep.Load() {
 		return
 	}
-	s.nextSweep = s.now + sweepInterval
+	s.nextSweep.Store(s.now + sweepInterval)
 	for range sweepMaxRounds {
 		s.sweepSeen, s.sweepExpired = 0, 0
 		s.sweepCursor = s.table.Scan(s.sweepCursor, sweepBuckets, s.onSweepFn)
@@ -267,10 +311,7 @@ func (s *shard[K, V]) sweepAll() {
 // onSweep reclaims n if it has expired.
 func (s *shard[K, V]) onSweep(n *node.Node[K, V]) {
 	s.sweepSeen++
-	if !n.IsExpired(s.now) {
-		return
+	if s.reclaim(n, s.now) {
+		s.sweepExpired++
 	}
-	s.sweepExpired++
-	s.drop(n)
-	s.recordEviction(n, CauseExpired)
 }

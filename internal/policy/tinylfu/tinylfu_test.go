@@ -480,7 +480,7 @@ func TestSteadyStateMissesDoNotResetTheSketch(t *testing.T) {
 			p.Add(newNode(k, 1), evict)
 			k++
 		})
-		if allocs > 1 { // the node itself
+		if allocs > 2 { // the node itself and its item
 			t.Fatalf("capacity %d: steady-state Add allocated %v times", capacity, allocs)
 		}
 		if f := p.sketch.Frequency(hot.Hash); f < 5 {

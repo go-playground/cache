@@ -4,12 +4,14 @@ import (
 	"runtime"
 
 	optionext "github.com/go-playground/pkg/v5/values/option"
+
+	"github.com/go-playground/cache/v2/internal/node"
 )
 
 // Engine modes. The mode is chosen once, when the cache is built, from the number of processors available.
 //
 // With one processor goroutines never run in parallel, so lock-free reads gain nothing yet force an allocation per
-// write. The direct mode instead uses a single shard whose reads take the mutex too, so existing entries are updated
+// overwrite. The direct mode instead uses a single shard whose reads take the mutex too, so existing entries are updated
 // in place. Both modes are safe for any number of goroutines and behave identically.
 const (
 	modeAuto uint8 = iota
@@ -55,40 +57,49 @@ func (e *Engine[K, V]) Direct() bool {
 func (e *Engine[K, V]) getDirect(s *shard[K, V], h uint64, k K) optionext.Option[V] {
 	s.mu.Lock()
 	n := s.table.Get(h, k)
-	if n != nil && (e.expiryMode == expireNever || e.touch(n)) {
-		s.policy.Access(n)
-		v := n.Value
+	if n == nil {
 		s.mu.Unlock()
-		e.recordHit()
-		return optionext.Some(v)
+		e.recordMiss()
+		return optionext.None[V]()
 	}
-	s.mu.Unlock()
-	if n != nil {
+	it := n.Item()
+	if e.expiryMode != expireNever && !e.touch(it) {
+		s.mu.Unlock()
 		e.Notify(s.expire(n))
+		e.recordMiss()
+		return optionext.None[V]()
 	}
-	e.recordMiss()
-	return optionext.None[V]()
+	s.policy.Access(n)
+	v := it.Value
+	s.mu.Unlock()
+	e.recordHit()
+	return optionext.Some(v)
+}
+
+func (e *Engine[K, V]) peekDirect(s *shard[K, V], h uint64, k K) optionext.Option[V] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.table.Get(h, k)
+	if n == nil || n.Item().IsExpired(e.now()) {
+		return optionext.None[V]()
+	}
+	return optionext.Some(n.Item().Value)
 }
 
 // setDirect maps k to v, updating an existing entry of the same weight in place so no allocation is needed. The
 // user's weigher and expiry function run before taking the lock.
 func (e *Engine[K, V]) setDirect(h uint64, k K, v V) Evictions[K, V] {
-	w := e.weigh(k, v)
-	var at int64
-	if e.expiryMode != expireNever {
-		at = e.expiresAt(e.now(), k, v)
-	}
+	w, at := e.weigh(k, v), e.expiry(k, v)
 	s := e.shard(h)
 	s.mu.Lock()
 	n := s.table.Get(h, k)
 	if n != nil && n.Weight == w {
-		n.Value = v
-		n.SetExpiresAt(at)
+		it := n.Item()
+		it.Value = v
+		it.SetExpiresAt(at)
 		s.policy.Update(n, n, s.onEvictFn)
 		return s.unlock()
 	}
-	n = &Node[K, V]{Key: k, Value: v, Hash: h, Weight: w}
-	n.SetExpiresAt(at)
-	s.put(n)
+	s.put(node.FromItem(k, node.NewItem(v, at), h, w))
 	return s.unlock()
 }

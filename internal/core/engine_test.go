@@ -503,7 +503,7 @@ func TestZeroAllocReadPath(t *testing.T) {
 	}
 }
 
-func TestSetAllocatesOnlyTheNode(t *testing.T) {
+func TestSetAllocatesOnlyTheEntry(t *testing.T) {
 	for _, p := range policies() {
 		t.Run(p.name, func(t *testing.T) {
 			e, _ := newEngine(t, p, 1000, nil)
@@ -511,12 +511,11 @@ func TestSetAllocatesOnlyTheNode(t *testing.T) {
 				e.Set(i, i)
 			}
 			i := 0
-			allocs := testing.AllocsPerRun(10_000, func() {
-				e.Set(i%1500, i)
-				i++
-			})
-			if allocs > 1 {
-				t.Fatalf("Set allocated %v times, want <= 1", allocs)
+			if allocs := testing.AllocsPerRun(10_000, func() { i++; e.Set(i, i) }); allocs > 2 {
+				t.Fatalf("inserting allocated %v times, want <= 2: the node and its item", allocs)
+			}
+			if allocs := testing.AllocsPerRun(10_000, func() { e.Set(i, 1) }); allocs > 1 {
+				t.Fatalf("overwriting allocated %v times, want <= 1: the item", allocs)
 			}
 		})
 	}
@@ -698,5 +697,62 @@ func TestShardCountFollowsProcessorsAndCapacity(t *testing.T) {
 		if got := shardsFor(c.capacity, c.weighted); got != c.want {
 			t.Errorf("shardsFor(%d, %v) = %d, want %d", c.capacity, c.weighted, got, c.want)
 		}
+	}
+}
+
+// TestReadsNeverMissAKeyBeingReplaced changes a key's weight on every write, which replaces its node rather than its
+// item. A reader that found the old node must go on to find the new one.
+func TestReadsNeverMissAKeyBeingReplaced(t *testing.T) {
+	for _, p := range policies() {
+		t.Run(p.name, func(t *testing.T) {
+			e := NewEngine(NewConfig(100, func(_, v int) uint32 { return uint32(v%2 + 1) }, p.new))
+			e.Set(1, 1)
+			var done atomic.Bool
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					for !done.Load() {
+						if e.Get(1).IsNone() {
+							t.Error("missed a key that was mapped throughout")
+							return
+						}
+					}
+				})
+			}
+			for v := range 200_000 {
+				e.Set(1, v)
+			}
+			done.Store(true)
+			wg.Wait()
+		})
+	}
+}
+
+// TestOverwritesAloneReclaimExpiredEntries checks that a cache whose only traffic is overwriting live keys, which takes
+// no lock, still frees the entries that expire around them.
+func TestOverwritesAloneReclaimExpiredEntries(t *testing.T) {
+	oneShard(t)
+	for _, p := range policies() {
+		t.Run(p.name, func(t *testing.T) {
+			e, clk := newEngine(t, p, 1000, func(c *Config[int, int]) {
+				c.ExpireAfter(func(k, _ int) time.Duration {
+					if k == 0 {
+						return 0
+					}
+					return time.Second
+				})
+			})
+			for k := range 500 {
+				e.Set(k, k)
+			}
+			clk.Advance(2 * time.Second)
+			for range 10 {
+				e.Set(0, 0)
+				clk.Advance(time.Duration(sweepInterval))
+			}
+			if got := e.shards[0].table.Len(); got != 1 {
+				t.Fatalf("%d entries mapped, want only the live one", got)
+			}
+		})
 	}
 }
