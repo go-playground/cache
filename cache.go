@@ -9,17 +9,15 @@
 //
 // All methods are safe for concurrent use, and a cache needs no background goroutine and no Close.
 //
-// A cache picks its engine automatically when built, from the processors available to the program (GOMAXPROCS):
-//   - With one processor, goroutines never run in parallel, so it uses a single mutex, applies eviction bookkeeping
-//     immediately and updates existing entries in place without allocating.
-//   - With more, reads are lock-free and eviction bookkeeping is buffered and applied in batches by whichever caller
-//     acquires the lock, so cores rarely contend.
+// A cache is split into shards by key, each with its own lock and an equal share of the capacity. How many is chosen
+// once, when the cache is built, from the processors available to the program (GOMAXPROCS) and the capacity:
+//   - With one processor there is one shard, and existing entries are updated in place without allocating.
+//   - With more, small caches still have one shard and larger ones several, so writers rarely contend. Reads are
+//     lock-free, so under contention recency and frequency are approximate.
 //
-// Both engines offer the same API and guarantees: an expired entry is never returned, capacity is enforced, and every
-// operation is safe for concurrent use. They differ in timing: with more than one processor, eviction bookkeeping is
-// applied a little after the operation that caused it, so recency and frequency are approximate and the cache may
-// briefly hold a few entries over capacity until its buffers drain. The choice is made once per cache: if
-// GOMAXPROCS changes afterwards, existing caches keep their engine.
+// Capacity is enforced per shard. As keys spread unevenly, a cache with several shards may evict an entry shortly before
+// it is full, and an entry heavier than one shard's share is not retained. Weighted caches are only split once each
+// share is at least 1<<20.
 package cache
 
 import (

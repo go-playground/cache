@@ -42,7 +42,11 @@ type state[K comparable, V any] struct {
 
 func newState[K comparable, V any](n int) *state[K, V] {
 	// A power of two no larger than n, so the mask reaches every stripe and small tables are not over-striped.
-	ns := min(1<<(bits.Len(uint(n))-1), nextPow2(runtime.GOMAXPROCS(0)*stripesPerProc))
+	return newStateStriped[K, V](n, min(1<<(bits.Len(uint(n))-1), nextPow2(runtime.GOMAXPROCS(0)*stripesPerProc)))
+}
+
+// newStateStriped is newState with ns, a power of two, size counter stripes.
+func newStateStriped[K comparable, V any](n, ns int) *state[K, V] {
 	return &state[K, V]{
 		buckets:    make([]bucket[K, V], n),
 		stripes:    make([]stripe, ns),

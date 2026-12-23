@@ -5,18 +5,12 @@ package node
 
 import "sync/atomic"
 
-const (
-	alive uint32 = iota
-	retired
-	dead
-)
-
 const inPolicyBit = 1 << 31
 
 // Node is a single cache entry.
 //
 // Key, Hash and Weight are immutable once the node is published to the table. In the concurrent engine Value is too:
-// updates publish a new node and retire the old one, so lock-free readers never race on it. The direct engine updates
+// updates publish a new node, so lock-free readers never race on it. The direct engine updates
 // Value in place, which is safe because all of its reads and writes hold the engine's mutex.
 type Node[K comparable, V any] struct {
 	Key   K
@@ -30,16 +24,14 @@ type Node[K comparable, V any] struct {
 	Weight uint32
 
 	// slot holds the policy owned slot in its low 31 bits and the engine owned in-policy flag in its top bit. Only
-	// accessed under the policy lock.
+	// accessed under the shard's mutex.
 	slot uint32
 
 	// Meta is policy owned state that may be accessed concurrently, such as S3-FIFO's inline frequency.
 	Meta atomic.Uint32
-
-	state atomic.Uint32
 }
 
-// New creates a new alive node.
+// New creates a node.
 func New[K comparable, V any](key K, value V, hash uint64, weight uint32) *Node[K, V] {
 	return &Node[K, V]{Key: key, Value: value, Hash: hash, Weight: weight}
 }
@@ -116,24 +108,4 @@ func (n *Node[K, V]) ExtendExpiresAt(at, granularity int64) {
 func (n *Node[K, V]) IsExpired(now int64) bool {
 	at := n.expiresAt.Load()
 	return at != 0 && at <= now
-}
-
-// IsAlive reports whether the node is still mapped in the table.
-func (n *Node[K, V]) IsAlive() bool {
-	return n.state.Load() == alive
-}
-
-// IsDead reports whether the node has been removed from both the table and the policy.
-func (n *Node[K, V]) IsDead() bool {
-	return n.state.Load() == dead
-}
-
-// Retire marks the node as removed from the table but potentially still tracked by the policy.
-func (n *Node[K, V]) Retire() {
-	n.state.CompareAndSwap(alive, retired)
-}
-
-// Die marks the node as removed from both the table and the policy.
-func (n *Node[K, V]) Die() {
-	n.state.Store(dead)
 }

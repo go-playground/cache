@@ -1,0 +1,276 @@
+package core
+
+import (
+	"math"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/go-playground/cache/v2/internal/node"
+	"github.com/go-playground/cache/v2/internal/policy"
+	"github.com/go-playground/cache/v2/internal/readbuf"
+	"github.com/go-playground/cache/v2/internal/table"
+	"github.com/go-playground/cache/v2/internal/xruntime"
+)
+
+const (
+	// shardsPerProc is how many shards an engine gets per processor, so writers to different keys rarely meet.
+	shardsPerProc = 8
+	// minShardEntries is the fewest entries a shard may hold. Keys spread unevenly over shards, which matters more the
+	// smaller they are.
+	minShardEntries = 128
+	// minShardWeight is minShardEntries for weighted caches, whose entries must each fit within one shard.
+	minShardWeight = 1 << 20
+)
+
+// maxReservedEntries bounds how much of the index is reserved at build. Capacities up to it, which covers nearly all
+// caches, get their whole index up front and never resize. Larger ones start at this size and grow towards their
+// exact bound in a few doublings, so an enormous capacity used to mean "practically unbounded" does not reserve
+// gigabytes (2^30 entries would be 18 GB) for entries that may never arrive.
+const maxReservedEntries = 1 << 20
+
+// Sweep pacing: at most one sweep of a shard per sweepInterval, each scanning sweepBuckets root buckets per round for
+// up to sweepMaxRounds rounds.
+const (
+	sweepInterval  = int64(time.Millisecond)
+	sweepBuckets   = 32
+	sweepMaxRounds = 8
+)
+
+// shard is an independent slice of the key space with its own share of the capacity.
+type shard[K comparable, V any] struct {
+	e      *Engine[K, V]
+	table  *table.Table[K, V]
+	policy policy.Policy[K, V]
+	inline policy.InlineAccessor[K, V]
+	reads  *readbuf.Buffer[node.Node[K, V]]
+
+	onEvictFn policy.EvictFunc[K, V]
+	onSweepFn func(*node.Node[K, V])
+	onReadFn  func(*node.Node[K, V])
+
+	// Everything above is read-only once built and read by every operation; everything below is written under mu. The
+	// padding keeps them on separate cache lines so writers do not invalidate readers' cached copies.
+	_ [xruntime.CacheLine]byte
+
+	// mu guards every write to the table, the policy and each node's policy links, slot and in-policy flag, and makes
+	// its holder the single consumer of reads. In the direct mode it also guards reads and in-place value updates.
+	mu        sync.Mutex
+	pending   Evictions[K, V]
+	evictions uint64
+
+	now          int64
+	sweepCursor  uint64
+	nextSweep    int64
+	sweepSeen    int
+	sweepExpired int
+
+	_ [xruntime.CacheLine]byte
+}
+
+// shardsFor returns how many shards, a power of two, suit capacity and the processors available.
+func shardsFor(capacity uint64, weighted bool) uint64 {
+	if shardsForTesting != 0 {
+		return shardsForTesting
+	}
+	least := uint64(minShardEntries)
+	if weighted {
+		least = minShardWeight
+	}
+	want := uint64(runtime.GOMAXPROCS(0) * shardsPerProc)
+	n := uint64(1)
+	for n < want && capacity/(2*n) >= least {
+		n *= 2
+	}
+	return n
+}
+
+// shardCapacity returns shard i's share of capacity over n shards; the shares sum to exactly capacity.
+func shardCapacity(capacity, n, i uint64) uint64 {
+	if i < capacity%n {
+		return capacity/n + 1
+	}
+	return capacity / n
+}
+
+func (s *shard[K, V]) init(e *Engine[K, V], cfg Config[K, V], capacity uint64) {
+	s.e = e
+	s.policy = cfg.newPolicy(capacity)
+	s.table = newTable(cfg, capacity, len(e.shards))
+	if e.direct {
+		// Reads hold mu and apply to the policy immediately.
+	} else if inline, ok := s.policy.(policy.InlineAccessor[K, V]); ok {
+		s.inline = inline
+	} else {
+		s.reads = readbuf.New[node.Node[K, V]]()
+	}
+	s.onEvictFn = s.onEvict
+	s.onSweepFn = s.onSweep
+	s.onReadFn = s.onRead
+}
+
+// newTable sizes the table for unweighted caches, whose capacity is an entry count, for capacity up front (see
+// maxReservedEntries) and bounds its growth to exactly what capacity needs. Weighted caches cannot know their entry
+// count, so their table starts small and grows on demand. Writers hold the shard's mutex, so the table needs no locks.
+func newTable[K comparable, V any](cfg Config[K, V], capacity uint64, shards int) *table.Table[K, V] {
+	if cfg.weigher != nil {
+		return table.NewUnsynchronized[K, V](0, 0)
+	}
+	bound := int(min(capacity, math.MaxInt32))
+	return table.NewUnsynchronized[K, V](min(bound, maxReservedEntries/shards), bound)
+}
+
+// recordAccess records a read of n without waiting for any lock.
+func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) {
+	if s.inline != nil {
+		s.inline.InlineAccess(n)
+		return
+	}
+	if s.reads.Add(n) == readbuf.Full {
+		s.e.Notify(s.tryDrainReads())
+	}
+}
+
+// tryDrainReads applies buffered reads unless mu is taken or another reader is already doing so for any shard, in
+// which case further reads are dropped until a buffer has room. Letting every core drain at once made pure reads up to
+// 3x slower, as cores kept taking policy state from each other.
+func (s *shard[K, V]) tryDrainReads() Evictions[K, V] {
+	if s.e.draining.Load() || !s.e.draining.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer s.e.draining.Store(false)
+	if !s.mu.TryLock() {
+		return nil
+	}
+	s.drainReads()
+	return s.unlock()
+}
+
+// lock acquires mu for a write. While reads of the shard do not collide its buffer has a single stripe, which is
+// applied first so that evictions see every earlier access. Once they do collide, writes leave the stripes to the
+// readers that fill them: visiting every core's stripe under mu made mixed workloads up to 2.7x slower.
+func (s *shard[K, V]) lock() {
+	s.mu.Lock()
+	if s.reads != nil && s.reads.Stripes() == 1 {
+		s.drainReads()
+	}
+}
+
+func (s *shard[K, V]) drainReads() {
+	if s.reads != nil {
+		s.reads.Drain(s.onReadFn)
+	}
+}
+
+// unlock sweeps expired entries if a sweep is due, then releases mu, returning pending notifications.
+func (s *shard[K, V]) unlock() Evictions[K, V] {
+	if s.e.expiryMode != expireNever {
+		s.now = s.e.now()
+		s.sweep()
+	}
+	evs := s.pending
+	s.pending = nil
+	s.mu.Unlock()
+	return evs
+}
+
+// put maps n's key to n, replacing any existing entry. Requires mu.
+func (s *shard[K, V]) put(n *node.Node[K, V]) {
+	old := s.table.Store(n)
+	n.SetInPolicy(true)
+	if old == nil {
+		s.policy.Add(n, s.onEvictFn)
+		return
+	}
+	old.SetInPolicy(false)
+	s.policy.Update(old, n, s.onEvictFn)
+}
+
+// drop stops tracking and unmaps n, which must be mapped. Requires mu.
+func (s *shard[K, V]) drop(n *node.Node[K, V]) {
+	s.policy.Remove(n)
+	s.unmap(n)
+}
+
+func (s *shard[K, V]) unmap(n *node.Node[K, V]) {
+	n.SetInPolicy(false)
+	s.table.DeleteNode(n)
+}
+
+// expire reclaims n, which a reader found expired, unless a writer got to it first by unmapping it or, in the direct
+// mode, rewriting it in place. Hot expired keys are thus freed immediately rather than by the sweep, and later reads of
+// them miss without locking.
+func (s *shard[K, V]) expire(n *node.Node[K, V]) Evictions[K, V] {
+	s.lock()
+	if n.InPolicy() && n.IsExpired(s.e.now()) {
+		s.drop(n)
+		s.recordEviction(n, CauseExpired)
+	}
+	return s.unlock()
+}
+
+func (s *shard[K, V]) recordEviction(n *node.Node[K, V], cause Cause) {
+	s.evictions++
+	if s.e.onEviction != nil {
+		s.pending = append(s.pending, Evicted[K, V]{Key: n.Key, Value: n.Value, Cause: cause})
+	}
+}
+
+// onEvict handles a node the policy has already unlinked.
+func (s *shard[K, V]) onEvict(n *node.Node[K, V]) {
+	s.unmap(n)
+	s.recordEviction(n, CauseSize)
+}
+
+// onRead applies a buffered read, unless n was removed or replaced since.
+func (s *shard[K, V]) onRead(n *node.Node[K, V]) {
+	if n.InPolicy() {
+		s.policy.Access(n)
+	}
+}
+
+// clear removes every entry. Requires mu.
+func (s *shard[K, V]) clear() {
+	s.policy.Clear(s.unmap)
+}
+
+// sweep reclaims expired entries incrementally, Redis style. Expired entries are never returned regardless; sweeping
+// only frees their capacity sooner. Checking an entry is a likely cache miss, so sweeps run at most once per
+// sweepInterval and scan a bounded run of buckets from a persistent cursor, continuing for more rounds only while a
+// round finds at least a quarter of its entries expired.
+func (s *shard[K, V]) sweep() {
+	if s.now < s.nextSweep {
+		return
+	}
+	s.nextSweep = s.now + sweepInterval
+	for range sweepMaxRounds {
+		s.sweepSeen, s.sweepExpired = 0, 0
+		s.sweepCursor = s.table.Scan(s.sweepCursor, sweepBuckets, s.onSweepFn)
+		if s.sweepSeen > 0 && s.sweepExpired*4 < s.sweepSeen {
+			return
+		}
+	}
+}
+
+// sweepAll reclaims every expired entry. Requires mu.
+func (s *shard[K, V]) sweepAll() {
+	if s.e.expiryMode == expireNever {
+		return
+	}
+	s.now = s.e.now()
+	s.table.Range(func(n *node.Node[K, V]) bool {
+		s.onSweep(n)
+		return true
+	})
+}
+
+// onSweep reclaims n if it has expired.
+func (s *shard[K, V]) onSweep(n *node.Node[K, V]) {
+	s.sweepSeen++
+	if !n.IsExpired(s.now) {
+		return
+	}
+	s.sweepExpired++
+	s.drop(n)
+	s.recordEviction(n, CauseExpired)
+}

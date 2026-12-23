@@ -37,22 +37,6 @@ func TestSlotAndInPolicyAreIndependent(t *testing.T) {
 	}
 }
 
-func TestLifecycle(t *testing.T) {
-	n := New(1, 1, 1, 1)
-	if !n.IsAlive() || n.IsDead() {
-		t.Fatal("new node must be alive")
-	}
-	n.Retire()
-	if n.IsAlive() || n.IsDead() {
-		t.Fatal("retired node is neither alive nor dead")
-	}
-	n.Die()
-	n.Retire()
-	if !n.IsDead() {
-		t.Fatal("retiring a dead node must not resurrect it")
-	}
-}
-
 func TestExpiry(t *testing.T) {
 	n := New(1, 1, 1, 1)
 	if n.IsExpired(1 << 62) {

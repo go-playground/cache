@@ -43,7 +43,7 @@ func TestDirectModeUpdatesInPlace(t *testing.T) {
 			e, _ := newEngine(t, p, 100, nil)
 			e.Set(1, 1)
 			h := e.Hash(1)
-			before := e.table.Get(h, 1)
+			before := e.Mapped(h, 1)
 			i := 0
 			allocs := testing.AllocsPerRun(1000, func() {
 				i++
@@ -52,7 +52,7 @@ func TestDirectModeUpdatesInPlace(t *testing.T) {
 			if allocs != 0 {
 				t.Fatalf("overwrite allocated %v times", allocs)
 			}
-			if e.table.Get(h, 1) != before || e.Get(1).Unwrap() != i {
+			if e.Mapped(h, 1) != before || e.Get(1).Unwrap() != i {
 				t.Fatal("overwrite must update the existing entry in place")
 			}
 			checkInvariants(t, e)
@@ -78,7 +78,7 @@ func TestDirectModeReclaimsExpiredEntriesOnRead(t *testing.T) {
 	if e.Get(1).IsSome() {
 		t.Fatal("expired entry returned")
 	}
-	if len(reclaimed) != 1 || e.table.Len() != 0 {
+	if len(reclaimed) != 1 || e.Stats().Len != 0 {
 		t.Fatalf("expired entry must be reclaimed by the read that found it, reclaimed %v", reclaimed)
 	}
 }

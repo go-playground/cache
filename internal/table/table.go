@@ -29,24 +29,37 @@ func New[K comparable, V any](sizeHint int) *Table[K, V] {
 	return NewBounded[K, V](sizeHint, 0)
 }
 
-// NewUnsynchronized is NewBounded for a caller that serialises every operation itself, e.g. with its own mutex. Its
-// writes skip bucket locking.
+// NewUnsynchronized is NewBounded for a caller that serialises writes itself, e.g. with its own mutex, so they
+// skip bucket locking. Get remains safe concurrently with them.
 func NewUnsynchronized[K comparable, V any](sizeHint, maxEntries int) *Table[K, V] {
-	t := NewBounded[K, V](sizeHint, maxEntries)
+	t := newTable[K, V](maxEntries)
 	t.unsync = true
+	t.cur.Store(t.newState(bucketsFor(sizeHint)))
 	return t
 }
 
 // NewBounded creates a table pre-sized for sizeHint entries that never grows beyond what maxEntries needs, so a table
 // for a bounded cache ends exactly sized for its capacity. maxEntries <= 0 means unbounded.
 func NewBounded[K comparable, V any](sizeHint, maxEntries int) *Table[K, V] {
-	// Unbounded tables still stop at MaxEntries, keeping range reduction within 32 bits.
-	t := &Table[K, V]{maxBuckets: bucketsFor(MaxEntries)}
-	if maxEntries > 0 {
-		t.maxBuckets = bucketsFor(maxEntries)
-	}
-	t.cur.Store(newState[K, V](bucketsFor(sizeHint)))
+	t := newTable[K, V](maxEntries)
+	t.cur.Store(t.newState(bucketsFor(sizeHint)))
 	return t
+}
+
+func newTable[K comparable, V any](maxEntries int) *Table[K, V] {
+	if maxEntries <= 0 {
+		// Unbounded tables still stop at MaxEntries, keeping range reduction within 32 bits.
+		maxEntries = MaxEntries
+	}
+	return &Table[K, V]{maxBuckets: bucketsFor(maxEntries)}
+}
+
+// newState returns a state of n buckets. Serialised writers never contend on its size counter, so it is not striped.
+func (t *Table[K, V]) newState(n int) *state[K, V] {
+	if t.unsync {
+		return newStateStriped[K, V](n, 1)
+	}
+	return newState[K, V](n)
 }
 
 // Get returns the node mapped to key, or nil. Lock-free.
@@ -194,7 +207,7 @@ func (t *Table[K, V]) grow(s *state[K, V]) {
 	if !s.growing.CompareAndSwap(false, true) {
 		return
 	}
-	ns := newState[K, V](n)
+	ns := t.newState(n)
 	s.frozen.Store(true)
 	oldN := uint64(len(s.buckets))
 	for i := range s.buckets {

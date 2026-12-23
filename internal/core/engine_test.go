@@ -2,7 +2,9 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -49,31 +51,51 @@ func newEngine(t testing.TB, p policyCase, capacity uint64, configure func(*Conf
 	return e, clk
 }
 
-// checkInvariants verifies, after quiescence and a drain, that the table and policy agree exactly.
+// oneShard makes engines built during the test use a single shard, for tests of behavior within one.
+func oneShard(t testing.TB) {
+	t.Helper()
+	shardsForTesting = 1
+	t.Cleanup(func() { shardsForTesting = 0 })
+}
+
+// checkInvariants verifies, after quiescence and a drain, that every shard's table and policy agree exactly.
 func checkInvariants(t testing.TB, e *Engine[int, int]) {
 	t.Helper()
 	e.Drain()
+	var capacity uint64
+	for i := range e.shards {
+		capacity += shardCapacity(e.capacity, uint64(len(e.shards)), uint64(i))
+		checkShard(t, e, i)
+	}
+	if capacity != e.capacity {
+		t.Fatalf("shards share capacity %d, want %d", capacity, e.capacity)
+	}
+}
+
+func checkShard(t testing.TB, e *Engine[int, int], i int) {
+	t.Helper()
+	s := &e.shards[i]
 	var mapped int
 	var weight uint64
-	e.table.Range(func(n *node.Node[int, int]) bool {
+	s.table.Range(func(n *node.Node[int, int]) bool {
 		mapped++
 		weight += uint64(n.Weight)
-		if !n.IsAlive() {
-			t.Fatalf("mapped node %d is not alive", n.Key)
-		}
 		if !n.InPolicy() {
 			t.Fatalf("mapped node %d is not tracked by the policy", n.Key)
 		}
+		if e.shard(n.Hash) != s {
+			t.Fatalf("node %d is in the wrong shard", n.Key)
+		}
 		return true
 	})
-	if mapped != e.table.Len() {
-		t.Fatalf("table Len %d but Range visited %d", e.table.Len(), mapped)
+	if mapped != s.table.Len() {
+		t.Fatalf("table Len %d but Range visited %d", s.table.Len(), mapped)
 	}
-	if weight != e.policy.Weight() {
-		t.Fatalf("mapped weight %d != policy weight %d", weight, e.policy.Weight())
+	if weight != s.policy.Weight() {
+		t.Fatalf("mapped weight %d != policy weight %d", weight, s.policy.Weight())
 	}
-	if weight > e.capacity {
-		t.Fatalf("weight %d exceeds capacity %d", weight, e.capacity)
+	if capacity := shardCapacity(e.capacity, uint64(len(e.shards)), uint64(i)); weight > capacity {
+		t.Fatalf("weight %d exceeds shard capacity %d", weight, capacity)
 	}
 }
 
@@ -351,62 +373,6 @@ func TestStatsDisabledByDefault(t *testing.T) {
 	}
 }
 
-// TestOutOfOrderTasksNeverLeakOrResurrect replays task orderings that concurrent producers can create, checking the
-// engine's state machine directly.
-func TestOutOfOrderTasksNeverLeakOrResurrect(t *testing.T) {
-	for _, p := range policies() {
-		t.Run(p.name, func(t *testing.T) {
-			e, _ := newEngine(t, p, 100, nil)
-			mk := func(k int) *node.Node[int, int] { return node.New(k, k, e.Hash(k), 1) }
-
-			// remove dequeued before its add
-			n := mk(1)
-			e.table.Store(n)
-			e.table.Delete(n.Hash, n.Key)
-			n.Retire()
-			e.mu.Lock()
-			e.remove(n)
-			e.add(n)
-			e.mu.Unlock()
-			if n.InPolicy() || !n.IsDead() {
-				t.Fatal("removed node must not be added")
-			}
-
-			// update dequeued before the add of the node it replaces
-			old, repl := mk(2), mk(2)
-			e.table.Store(old)
-			e.table.Store(repl)
-			old.Retire()
-			e.mu.Lock()
-			e.update(old, repl)
-			e.add(old)
-			e.mu.Unlock()
-			if old.InPolicy() || !repl.InPolicy() {
-				t.Fatal("replacement must be tracked, replaced node must not")
-			}
-
-			// update whose replacement was already removed
-			a, b := mk(3), mk(3)
-			e.table.Store(a)
-			e.mu.Lock()
-			e.add(a)
-			e.mu.Unlock()
-			e.table.Store(b)
-			a.Retire()
-			e.table.Delete(b.Hash, b.Key)
-			b.Retire()
-			e.mu.Lock()
-			e.remove(b)
-			e.update(a, b)
-			e.mu.Unlock()
-			if a.InPolicy() || b.InPolicy() {
-				t.Fatal("neither node may remain tracked")
-			}
-			checkInvariants(t, e)
-		})
-	}
-}
-
 // TestConcurrentStress hammers every policy with mixed operations then verifies table/policy consistency.
 func TestConcurrentStress(t *testing.T) {
 	for _, p := range policies() {
@@ -559,6 +525,7 @@ func TestSetAllocatesOnlyTheNode(t *testing.T) {
 // TestSweepReclaimsExpiredEntriesIncrementally checks that normal maintenance, without a full Drain, reclaims expired
 // entries over successive sweeps, at most one sweep per sweepInterval.
 func TestSweepReclaimsExpiredEntriesIncrementally(t *testing.T) {
+	oneShard(t)
 	var expired atomic.Int64
 	e, clk := newEngine(t, policies()[0], 1<<16, func(c *Config[int, int]) {
 		c.ExpireAfterWrite(time.Second)
@@ -574,15 +541,15 @@ func TestSweepReclaimsExpiredEntriesIncrementally(t *testing.T) {
 	}
 	clk.Advance(2 * time.Second)
 
-	cursor := e.sweepCursor
+	cursor := e.shards[0].sweepCursor
 	e.Set(-1, -1)
 	e.Set(-2, -2)
-	if e.sweepCursor == cursor {
+	if e.shards[0].sweepCursor == cursor {
 		t.Fatal("first maintenance after expiry should sweep")
 	}
-	cursor = e.sweepCursor
+	cursor = e.shards[0].sweepCursor
 	e.Set(-3, -3)
-	if e.sweepCursor != cursor {
+	if e.shards[0].sweepCursor != cursor {
 		t.Fatal("a second sweep within sweepInterval must not run")
 	}
 
@@ -591,7 +558,7 @@ func TestSweepReclaimsExpiredEntriesIncrementally(t *testing.T) {
 		clk.Advance(time.Duration(sweepInterval))
 		e.Set(-4, -4)
 		maintenances++
-		if maintenances > e.table.Buckets() {
+		if maintenances > e.shards[0].table.Buckets() {
 			t.Fatalf("only %d of %d expired entries reclaimed after %d sweeps", expired.Load(), n, maintenances)
 		}
 	}
@@ -604,14 +571,15 @@ func TestSweepReclaimsExpiredEntriesIncrementally(t *testing.T) {
 // TestSweepRunsExtraRoundsWhenMostlyExpired checks the adaptive rounds: a sweep that keeps finding expired entries
 // continues, so a mostly expired cache is reclaimed in a handful of sweeps rather than one bucket run per sweep.
 func TestSweepRunsExtraRoundsWhenMostlyExpired(t *testing.T) {
+	oneShard(t)
 	e, clk := newEngine(t, policies()[0], 1<<14, func(c *Config[int, int]) { c.ExpireAfterWrite(time.Second) })
 	for i := range 1 << 14 {
 		e.Set(i, i)
 	}
 	clk.Advance(2 * time.Second)
-	before := e.sweepCursor
+	before := e.shards[0].sweepCursor
 	e.Set(-1, -1)
-	if scanned := e.sweepCursor - before; scanned != sweepBuckets*sweepMaxRounds {
+	if scanned := e.shards[0].sweepCursor - before; scanned != sweepBuckets*sweepMaxRounds {
 		t.Fatalf("scanned %d buckets, want %d when every round is mostly expired", scanned, sweepBuckets*sweepMaxRounds)
 	}
 }
@@ -626,24 +594,6 @@ func TestSweepSkipsLiveAndUnexpiredEntries(t *testing.T) {
 	if e.Stats().Len != 50 {
 		t.Fatal("unexpired entries must survive sweeps")
 	}
-}
-
-// TestSweepOfEntryNotYetInPolicy reclaims an expired entry whose add task has not been applied yet; the later add
-// must then be skipped.
-func TestSweepOfEntryNotYetInPolicy(t *testing.T) {
-	e, clk := newEngine(t, policies()[0], 100, func(c *Config[int, int]) { c.ExpireAfterWrite(time.Second) })
-	n := e.NewNode(e.Hash(1), 1, 1)
-	e.table.Store(n)
-	clk.Advance(2 * time.Second)
-	e.mu.Lock()
-	e.drainNow = clk.Now()
-	e.onSweep(n)
-	e.add(n)
-	e.mu.Unlock()
-	if n.InPolicy() || !n.IsDead() || e.table.Len() != 0 {
-		t.Fatal("expired pending entry must be reclaimed and its add skipped")
-	}
-	checkInvariants(t, e)
 }
 
 // TestExpiredEntryIsReclaimedByTheReadThatFindsIt checks a read of an expired key frees it at once, in both engines,
@@ -669,7 +619,7 @@ func TestExpiredEntryIsReclaimedByTheReadThatFindsIt(t *testing.T) {
 				t.Fatal("expired entry returned")
 			}
 			e.Drain()
-			if e.table.Get(e.Hash(3), 3) != nil {
+			if e.Mapped(e.Hash(3), 3) != nil {
 				t.Fatal("expired entry still mapped after the read that found it")
 			}
 			if !slices.Contains(expired, 3) {
@@ -678,42 +628,6 @@ func TestExpiredEntryIsReclaimedByTheReadThatFindsIt(t *testing.T) {
 			checkInvariants(t, e)
 		})
 	}
-}
-
-// TestTryDrainStopsAfterMaxRoundsUnderSustainedRequests simulates a write racing every maintenance round. The caller
-// must stop after maxDrainRounds rather than keep draining on behalf of others, and must not block on the lock.
-func TestTryDrainStopsAfterMaxRoundsUnderSustainedRequests(t *testing.T) {
-	e, _ := newEngine(t, policies()[0], 16, func(c *Config[int, int]) { c.ExpireAfterWrite(time.Hour) })
-	release := make(chan struct{})
-	var rounds atomic.Int32
-	// Maintenance reads the clock once per round, after marking itself in progress.
-	e.SetClockForTesting(func() int64 {
-		n := rounds.Add(1)
-		if n > maxDrainRounds {
-			<-release
-		}
-		if n <= 2*maxDrainRounds {
-			e.status.Store(drainRequired)
-		}
-		return 1
-	})
-
-	done := make(chan struct{})
-	go func() {
-		e.tryDrain()
-		close(done)
-	}()
-	select {
-	case <-done:
-		if got := rounds.Load(); got != maxDrainRounds {
-			t.Errorf("tryDrain ran %d maintenance rounds, want %d", got, maxDrainRounds)
-		}
-	case <-time.After(time.Second):
-		t.Error("tryDrain kept draining past maxDrainRounds on the caller's goroutine")
-	}
-	close(release)
-	<-done
-	e.Drain()
 }
 
 // TestInsertIfOnlyReplacesAMissingOrExpiredMapping pins the guard behind GetOrLoad: a load only runs after a miss, so
@@ -745,5 +659,44 @@ func TestInsertIfOnlyReplacesAMissingOrExpiredMapping(t *testing.T) {
 				t.Fatal("InsertIf refused to replace an expired entry")
 			}
 		})
+	}
+}
+
+// TestExpireLeavesAnEntryRevivedInPlace covers a direct mode reader that found an entry expired, then lost the race for
+// the mutex to a Set that rewrote that same entry.
+func TestExpireLeavesAnEntryRevivedInPlace(t *testing.T) {
+	defer func(mode uint8) { modeForTesting = mode }(modeForTesting)
+	SetModeForTesting(true)
+	e, clk := newEngine(t, policies()[0], 10, func(c *Config[int, int]) { c.ExpireAfterWrite(time.Second) })
+	e.Set(1, 1)
+	clk.Advance(2 * time.Second)
+	n := e.Mapped(e.Hash(1), 1)
+	e.Set(1, 2)
+	if evs := e.shard(n.Hash).expire(n); len(evs) != 0 {
+		t.Fatalf("evicted %v", evs)
+	}
+	if v := e.Get(1); v.IsNone() || v.Unwrap() != 2 {
+		t.Fatalf("Get = %v, want 2", v)
+	}
+}
+
+func TestShardCountFollowsProcessorsAndCapacity(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	for _, c := range []struct {
+		capacity uint64
+		weighted bool
+		want     uint64
+	}{
+		{0, false, 1},
+		{2*minShardEntries - 1, false, 1},
+		{2 * minShardEntries, false, 2},
+		{1 << 20, false, 4 * shardsPerProc},
+		{1 << 20, true, 1},
+		{2 * minShardWeight, true, 2},
+		{math.MaxUint64, true, 4 * shardsPerProc},
+	} {
+		if got := shardsFor(c.capacity, c.weighted); got != c.want {
+			t.Errorf("shardsFor(%d, %v) = %d, want %d", c.capacity, c.weighted, got, c.want)
+		}
 	}
 }

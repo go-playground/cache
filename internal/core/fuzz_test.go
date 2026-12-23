@@ -28,11 +28,8 @@ const (
 	fuzzTTL  = 5 * time.Millisecond
 	// maxClears bounds Clear calls per run, each of which is part of every key's history.
 	maxClears = 6
-	// clearRepeats is how many more times one Clear may remove a key that is Set again while it runs: its Range visits
-	// the key again if the new entry lands in a slot it has not reached yet.
-	clearRepeats = 2
 	// maxKeyEvents leaves room in a key's history for every Clear and the final Get.
-	maxKeyEvents = conctest.MaxOps - maxClears*(1+clearRepeats) - 1
+	maxKeyEvents = conctest.MaxOps - maxClears - 1
 	maxFuzzOps   = 2048
 )
 
@@ -201,13 +198,8 @@ func (f *engineFuzz) run(worker int, ops []engineOp) *engineLog {
 			call := conctest.Now()
 			f.e.Clear()
 			o := conctest.Op[engineEvent]{Call: call, Return: conctest.Now(), Event: engineEvent{kind: opClear}}
-			again := o
-			again.Optional = true
 			for k := range log {
 				log[k] = append(log[k], o)
-				for range clearRepeats {
-					log[k] = append(log[k], again)
-				}
 			}
 		default:
 			f.keyed(log, op, valueOf(worker, seq, op.key))

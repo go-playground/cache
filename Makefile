@@ -26,7 +26,6 @@ fuzz:
 fuzz-concurrent:
 	for race in "" -race; do \
 		go test $$race -run=NONE -fuzz=FuzzTableConcurrent -fuzztime=$(FUZZTIME) -fuzzminimizetime=1x ./internal/table/ && \
-		go test $$race -run=NONE -fuzz=FuzzConcurrentDelivery -fuzztime=$(FUZZTIME) -fuzzminimizetime=1x ./internal/writebuf/ && \
 		go test $$race -run=NONE -fuzz=FuzzEngineConcurrent -fuzztime=$(FUZZTIME) -fuzzminimizetime=1x ./internal/core/ && \
 		go test $$race -run=NONE -fuzz=FuzzGetOrLoadCoherence -fuzztime=$(FUZZTIME) -fuzzminimizetime=1x . || exit 1; \
 	done
