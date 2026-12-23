@@ -196,22 +196,27 @@ func (e *Engine[K, V]) SetHashed(h uint64, k K, v V) Evictions[K, V] {
 	if e.direct {
 		return e.setDirect(h, k, v)
 	}
-	w, at := e.weigh(k, v), e.expiry(k, v)
+	w := e.weigh(k, v)
+	now, at := e.expiry(k, v)
 	it := node.NewItem(v, at)
 	s := e.shard(h)
 	if n := s.table.Get(h, k); n != nil && n.Weight == w && n.Overwrite(it) {
-		return s.recordAccess(n).join(s.trySweep())
+		return s.recordAccess(n).join(s.trySweep(now))
 	}
 	n := node.FromItem(k, it, h, w)
 	s.lock()
 	s.put(n)
-	return s.unlock()
+	return s.unlockAt(now)
 }
 
 // NewNode prepares an entry, running the user's weigher and expiry function. Kept separate from InsertIf so callers
 // holding their own locks can run user code before acquiring them.
 func (e *Engine[K, V]) NewNode(h uint64, k K, v V) *Node[K, V] {
-	w, at := e.weigh(k, v), e.expiry(k, v)
+	w := e.weigh(k, v)
+	_, at := e.expiry(k, v)
+	if e.direct {
+		return node.NewInline(k, v, at, h, w)
+	}
 	return node.FromItem(k, node.NewItem(v, at), h, w)
 }
 
@@ -228,7 +233,7 @@ func (e *Engine[K, V]) InsertIf(expected, n *Node[K, V]) (Evictions[K, V], bool)
 	s := e.shard(n.Hash)
 	s.lock()
 	// Sealing the expired entry first stops a racing Set from reviving it unseen.
-	if s.table.Get(n.Hash, n.Key) != expected || expected != nil && expected.SealExpired(e.now()) == nil {
+	if s.table.Get(n.Hash, n.Key) != expected || expected != nil && s.sealExpired(expected, e.now()) == nil {
 		return s.unlock(), false
 	}
 	e.recordSet()
@@ -243,20 +248,21 @@ func (e *Engine[K, V]) weigh(k K, v V) uint32 {
 	return max(e.weigher(k, v), 1)
 }
 
-// expiry returns when an entry written now expires, 0 meaning never.
-func (e *Engine[K, V]) expiry(k K, v V) int64 {
+// expiry returns the current instant and when an entry written now expires, 0 meaning never. Both are 0 if the cache has
+// no expiry, sparing it the clock.
+func (e *Engine[K, V]) expiry(k K, v V) (now, at int64) {
 	if e.expiryMode == expireNever {
-		return 0
+		return 0, 0
 	}
-	now := e.now()
+	now = e.now()
 	if e.expiryMode != expireCustom {
-		return addSaturating(now, e.ttl)
+		return now, addSaturating(now, e.ttl)
 	}
 	d := e.expireFn(k, v)
 	if d <= 0 {
-		return 0
+		return now, 0
 	}
-	return addSaturating(now, int64(d))
+	return now, addSaturating(now, int64(d))
 }
 
 // addSaturating adds a non-negative duration to a monotonic instant, saturating rather than wrapping to a negative
@@ -278,7 +284,7 @@ func (e *Engine[K, V]) RemoveHashed(h uint64, k K) {
 	s := e.shard(h)
 	s.lock()
 	if n := s.table.Get(h, k); n != nil {
-		n.Seal()
+		s.seal(n)
 		s.drop(n)
 	}
 	e.Notify(s.unlock())

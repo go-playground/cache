@@ -155,11 +155,11 @@ func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) Evictions[K, V] {
 
 // trySweep sweeps if one is due and mu is free, so that a shard which is only ever overwritten still reclaims expired
 // entries.
-func (s *shard[K, V]) trySweep() Evictions[K, V] {
-	if s.e.expiryMode == expireNever || s.e.now() < s.nextSweep.Load() || !s.mu.TryLock() {
+func (s *shard[K, V]) trySweep(now int64) Evictions[K, V] {
+	if s.e.expiryMode == expireNever || now < s.nextSweep.Load() || !s.mu.TryLock() {
 		return nil
 	}
-	return s.unlock()
+	return s.unlockAt(now)
 }
 
 // tryDrainReads applies buffered reads unless mu is taken or another reader is already doing so for any shard, in
@@ -195,8 +195,17 @@ func (s *shard[K, V]) drainReads() {
 
 // unlock sweeps expired entries if a sweep is due, then releases mu, returning pending notifications.
 func (s *shard[K, V]) unlock() Evictions[K, V] {
+	var now int64
 	if s.e.expiryMode != expireNever {
-		s.now = s.e.now()
+		now = s.e.now()
+	}
+	return s.unlockAt(now)
+}
+
+// unlockAt is unlock reusing the caller's clock reading. One taken before waiting for mu only delays a sweep.
+func (s *shard[K, V]) unlockAt(now int64) Evictions[K, V] {
+	if s.e.expiryMode != expireNever {
+		s.now = now
 		s.sweep()
 	}
 	evs := s.pending
@@ -214,7 +223,7 @@ func (s *shard[K, V]) put(n *node.Node[K, V]) {
 		return
 	}
 	// Sealed only now that n is mapped, so a reader finding old sealed finds n next.
-	old.Seal()
+	s.seal(old)
 	old.SetInPolicy(false)
 	s.policy.Update(old, n, s.onEvictFn)
 }
@@ -230,6 +239,26 @@ func (s *shard[K, V]) unmap(n *node.Node[K, V]) {
 	s.table.DeleteNode(n)
 }
 
+// seal ends lock-free overwrites of n, which is about to be or was just unmapped, and returns its final item. The direct
+// mode has none to end. Requires mu.
+func (s *shard[K, V]) seal(n *node.Node[K, V]) *node.Item[V] {
+	if s.e.direct {
+		return n.Inline()
+	}
+	return n.Seal()
+}
+
+// sealExpired is seal only if n, which must be mapped, has expired by now, else it returns nil. Requires mu.
+func (s *shard[K, V]) sealExpired(n *node.Node[K, V], now int64) *node.Item[V] {
+	if !s.e.direct {
+		return n.SealExpired(now)
+	}
+	if it := n.Inline(); it.IsExpired(now) {
+		return it
+	}
+	return nil
+}
+
 // expire reclaims n, which a reader found expired, unless a writer unmapped or overwrote it first. Hot expired keys are
 // thus freed immediately rather than by the sweep, and later reads of them miss without locking.
 func (s *shard[K, V]) expire(n *node.Node[K, V]) Evictions[K, V] {
@@ -240,7 +269,10 @@ func (s *shard[K, V]) expire(n *node.Node[K, V]) Evictions[K, V] {
 
 // reclaim evicts n if it is mapped and has expired by now, reporting whether it did. Requires mu.
 func (s *shard[K, V]) reclaim(n *node.Node[K, V], now int64) bool {
-	it := n.SealExpired(now)
+	if !n.InPolicy() {
+		return false
+	}
+	it := s.sealExpired(n, now)
 	if it == nil {
 		return false
 	}
@@ -258,7 +290,7 @@ func (s *shard[K, V]) recordEviction(n *node.Node[K, V], it *node.Item[V], cause
 
 // onEvict handles a node the policy has already unlinked.
 func (s *shard[K, V]) onEvict(n *node.Node[K, V]) {
-	it := n.Seal()
+	it := s.seal(n)
 	s.unmap(n)
 	s.recordEviction(n, it, CauseSize)
 }
@@ -273,7 +305,7 @@ func (s *shard[K, V]) onRead(n *node.Node[K, V]) {
 // clear removes every entry. Requires mu.
 func (s *shard[K, V]) clear() {
 	s.policy.Clear(func(n *node.Node[K, V]) {
-		n.Seal()
+		s.seal(n)
 		s.unmap(n)
 	})
 }

@@ -62,7 +62,7 @@ func (e *Engine[K, V]) getDirect(s *shard[K, V], h uint64, k K) optionext.Option
 		e.recordMiss()
 		return optionext.None[V]()
 	}
-	it := n.Item()
+	it := n.Inline()
 	if e.expiryMode != expireNever && !e.touch(it) {
 		s.mu.Unlock()
 		e.Notify(s.expire(n))
@@ -80,26 +80,27 @@ func (e *Engine[K, V]) peekDirect(s *shard[K, V], h uint64, k K) optionext.Optio
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.table.Get(h, k)
-	if n == nil || n.Item().IsExpired(e.now()) {
+	if n == nil || n.Inline().IsExpired(e.now()) {
 		return optionext.None[V]()
 	}
-	return optionext.Some(n.Item().Value)
+	return optionext.Some(n.Inline().Value)
 }
 
 // setDirect maps k to v, updating an existing entry of the same weight in place so no allocation is needed. The
 // user's weigher and expiry function run before taking the lock.
 func (e *Engine[K, V]) setDirect(h uint64, k K, v V) Evictions[K, V] {
-	w, at := e.weigh(k, v), e.expiry(k, v)
+	w := e.weigh(k, v)
+	now, at := e.expiry(k, v)
 	s := e.shard(h)
 	s.mu.Lock()
 	n := s.table.Get(h, k)
 	if n != nil && n.Weight == w {
-		it := n.Item()
+		it := n.Inline()
 		it.Value = v
 		it.SetExpiresAt(at)
 		s.policy.Update(n, n, s.onEvictFn)
-		return s.unlock()
+		return s.unlockAt(now)
 	}
-	s.put(node.FromItem(k, node.NewItem(v, at), h, w))
-	return s.unlock()
+	s.put(node.NewInline(k, v, at, h, w))
+	return s.unlockAt(now)
 }

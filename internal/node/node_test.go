@@ -7,16 +7,37 @@ import (
 	"github.com/go-playground/cache/v2/internal/conctest"
 )
 
-// TestNodeIsCompact pins the entry size: K + 48 bytes for the node and V + 8 for its item.
+// TestNodeIsCompact pins the entry size: K + 48 bytes for a node and V + 8 for its item, or K + V + 48 with it inline.
 func TestNodeIsCompact(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("layout pinned for 64-bit platforms")
 	}
-	if n, it := unsafe.Sizeof(Node[int, int]{}), unsafe.Sizeof(Item[int]{}); n != 56 || it != 16 {
-		t.Fatalf("int→int entry is %d + %d bytes, want 56 + 16", n, it)
+	for _, c := range []struct {
+		name      string
+		got, want uintptr
+	}{
+		{"int node", unsafe.Sizeof(swappable[int, int]{}), 56},
+		{"int item", unsafe.Sizeof(Item[int]{}), 16},
+		{"int→int inline", unsafe.Sizeof(inline[int, int]{}), 64},
+		{"string node", unsafe.Sizeof(swappable[string, []byte]{}), 64},
+		{"[]byte item", unsafe.Sizeof(Item[[]byte]{}), 32},
+		{"string→[]byte inline", unsafe.Sizeof(inline[string, []byte]{}), 88},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s is %d bytes, want %d", c.name, c.got, c.want)
+		}
 	}
-	if n, it := unsafe.Sizeof(Node[string, []byte]{}), unsafe.Sizeof(Item[[]byte]{}); n != 64 || it != 32 {
-		t.Fatalf("string→[]byte entry is %d + %d bytes, want 64 + 32", n, it)
+}
+
+func TestInlineNodeHoldsItsItem(t *testing.T) {
+	n := NewInline("k", "v", 10, 1, 2)
+	it := n.Inline()
+	if n.Key != "k" || n.Hash != 1 || n.Weight != 2 || it.Value != "v" || it.IsExpired(9) || !it.IsExpired(10) {
+		t.Fatalf("unexpected node %+v with item %+v", n, it)
+	}
+	it.Value = "w"
+	if n.Inline().Value != "w" {
+		t.Fatal("in-place update lost")
 	}
 }
 
@@ -42,7 +63,7 @@ func TestSealTakesTheLastOverwrite(t *testing.T) {
 	const writers = 4
 	for range 5000 {
 		n := New(1, 0, 1, 1)
-		n.item.Load().SetExpiresAt(1)
+		n.Item().SetExpiresAt(1)
 		var ok [writers + 1]bool
 		var sealed *Item[int]
 		conctest.Race(t, writers+1, func(w int) {
