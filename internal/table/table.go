@@ -51,10 +51,10 @@ func NewBounded[K comparable, V any](sizeHint, maxEntries int) *Table[K, V] {
 
 // Get returns the node mapped to key, or nil. Lock-free.
 //
-// A reader may still walk a state that has since been replaced. That state is frozen before it is copied and is
-// never written again, so it equals the logical map from the freeze until the first write to its successor, which
-// can only happen after the successor is published. Whatever the reader returns was therefore the mapping at some
-// instant within its own call.
+// A reader may still walk a state that has since been replaced. Writers keep updating each root of that state until
+// the resizer copies it, never after, and the successor takes no writes until it is published once every root is
+// copied. Each root of the old state therefore holds the current mapping of its keys until the successor's first
+// write, so whatever the reader returns was the mapping at some instant within its own call.
 func (t *Table[K, V]) Get(hash uint64, key K) *node.Node[K, V] {
 	s := t.cur.Load()
 	tag := tagOf(hash)
@@ -184,15 +184,18 @@ func (t *Table[K, V]) unlock(root *bucket[K, V]) {
 }
 
 // grow replaces s with a state twice its size, or exactly the size maxBuckets needs if that is smaller; a table at
-// its bound never grows and absorbs any transient excess in overflow buckets. The goroutine that freezes s is its
-// only resizer; everyone else returns immediately. The successor is unreachable until published, so its buckets need
-// no locking while copying, and the atomic publish orders the copied contents before any use.
+// its bound never grows and absorbs any transient excess in overflow buckets. The goroutine that sets growing is its
+// only resizer; everyone else returns immediately. The resizer allocates the successor before freezing s, so if the
+// allocation panics writers carry on into s rather than waiting forever for a successor that never comes. The
+// successor is unreachable until published, so its buckets need no locking while copying, and the atomic publish
+// orders the copied contents before any use.
 func (t *Table[K, V]) grow(s *state[K, V]) {
 	n := min(2*len(s.buckets), t.maxBuckets)
-	if !s.frozen.CompareAndSwap(false, true) {
+	if !s.growing.CompareAndSwap(false, true) {
 		return
 	}
 	ns := newState[K, V](n)
+	s.frozen.Store(true)
 	oldN := uint64(len(s.buckets))
 	for i := range s.buckets {
 		root := &s.buckets[i]

@@ -9,3 +9,19 @@ func SetClockForTesting[K comparable, V any](c *Cache[K, V], now func() int64) {
 func Drain[K comparable, V any](c *Cache[K, V]) {
 	c.e.Drain()
 }
+
+// Loading returns how many GetOrLoad calls c still has registered.
+func Loading[K comparable, V any](c *Cache[K, V]) int {
+	f := c.loads.Load()
+	if f == nil {
+		return 0
+	}
+	n := 0
+	for i := range f.shards {
+		s := &f.shards[i]
+		s.mu.Lock()
+		n += len(s.calls)
+		s.mu.Unlock()
+	}
+	return max(n, int(f.active.Load()))
+}

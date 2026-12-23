@@ -52,13 +52,17 @@ type Loader[K comparable, V any] func(ctx context.Context, key K) resultext.Resu
 func (c *Cache[K, V]) GetOrLoad(ctx context.Context, key K, load Loader[K, V]) resultext.Result[V, error] {
 	e := c.engine()
 	h := e.Hash(key)
+	if v := e.GetHashed(h, key); v.IsSome() {
+		return resultext.Ok[V, error](v.Unwrap())
+	}
 	for {
-		if v := e.GetHashed(h, key); v.IsSome() {
-			return resultext.Ok[V, error](v.Unwrap())
-		}
 		res, retry := c.inflight().do(ctx, e, h, key, load)
 		if !retry {
 			return res
+		}
+		// A retry after the loading caller's cancellation is the same GetOrLoad, so it does not count another miss.
+		if v := e.PeekHashed(h, key); v.IsSome() {
+			return resultext.Ok[V, error](v.Unwrap())
 		}
 	}
 }
@@ -103,7 +107,9 @@ func (f *inflight[K, V]) shard(h uint64) *loadShard[K, V] {
 func (f *inflight[K, V]) do(ctx context.Context, e *core.Engine[K, V], h uint64, key K, load Loader[K, V]) (resultext.Result[V, error], bool) {
 	s := f.shard(h)
 	s.mu.Lock()
-	if existing, ok := s.calls[key]; ok {
+	// An invalidated call predates a Set, Remove or Clear that has returned; joining it would hand this caller a
+	// result from before that write, so a fresh call replaces it while its own waiters still receive its result.
+	if existing, ok := s.calls[key]; ok && !existing.invalidated {
 		s.mu.Unlock()
 		return wait(ctx, existing)
 	}
@@ -186,10 +192,14 @@ func (f *inflight[K, V]) lead(ctx context.Context, e *core.Engine[K, V], s *load
 // when the loader did not run.
 //
 // Two guards keep a stale load from overwriting a newer write or resurrecting a removed key. Set, Remove and Clear
-// invalidate under the shard lock before writing the table, covering writes that saw the call registered. A write
-// that ran its invalidation just before the call was registered is caught by InsertIf: the store only happens if the
-// key still maps to what it did before the load began and that mapping is absent or expired, so a write published at
-// any point after the miss wins.
+// invalidate under the shard lock both before and after writing the table, so a call that is registered when a write
+// returns, or was when it began, never stores. That leaves a call that registered and reached this point within one
+// write: InsertIf only stores if the key still maps to what it did before the load began and that mapping is absent or
+// expired, so the call never overwrites the write's live value. If that value is already gone the call does store,
+// which is not stale, as its load began after the write was called.
+//
+// InsertIf alone is not enough: once a written value has been evicted or has expired, the key looks as it did before
+// the write.
 func (f *inflight[K, V]) release(e *core.Engine[K, V], s *loadShard[K, V], key K, cl *call[K, V], n *core.Node[K, V], loaded Loader[K, V]) {
 	if loaded != nil {
 		e.RecordLoad(cl.res.IsErr())
@@ -201,7 +211,10 @@ func (f *inflight[K, V]) release(e *core.Engine[K, V], s *loadShard[K, V], key K
 		if n != nil && !cl.invalidated {
 			evs, _ = e.InsertIf(cl.expected, n)
 		}
-		delete(s.calls, key)
+		// A fresh call may have replaced this invalidated one.
+		if s.calls[key] == cl {
+			delete(s.calls, key)
+		}
 	}()
 	f.active.Add(-1)
 	close(cl.done)

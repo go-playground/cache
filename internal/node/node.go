@@ -98,6 +98,20 @@ func (n *Node[K, V]) SetExpiresAt(at int64) {
 	n.expiresAt.Store(at)
 }
 
+// ExtendExpiresAt moves the expiry instant to at if that is at least granularity later, and never moves it earlier, so
+// a reader that was descheduled cannot undo the extension of a more recent one.
+func (n *Node[K, V]) ExtendExpiresAt(at, granularity int64) {
+	for {
+		cur := n.expiresAt.Load()
+		if at <= cur || at-cur < granularity {
+			return
+		}
+		if n.expiresAt.CompareAndSwap(cur, at) {
+			return
+		}
+	}
+}
+
 // IsExpired reports whether the node has expired at the given monotonic instant.
 func (n *Node[K, V]) IsExpired(now int64) bool {
 	at := n.expiresAt.Load()

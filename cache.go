@@ -60,7 +60,9 @@ func (c *Cache[K, V]) Set(key K, value V) {
 	e := c.engine()
 	h := e.Hash(key)
 	c.invalidate(h, key)
-	e.Notify(e.SetHashed(h, key, value))
+	evs := e.SetHashed(h, key, value)
+	c.invalidate(h, key)
+	e.Notify(evs)
 }
 
 // Remove removes key if present. A GetOrLoad for key that is in flight will not store its result.
@@ -69,15 +71,16 @@ func (c *Cache[K, V]) Remove(key K) {
 	h := e.Hash(key)
 	c.invalidate(h, key)
 	e.RemoveHashed(h, key)
+	c.invalidate(h, key)
 }
 
-// Clear removes every entry. GetOrLoad calls in flight will not store their results.
+// Clear removes every entry present when it is called; one Set while it runs may or may not be removed. GetOrLoad calls
+// in flight will not store their results.
 func (c *Cache[K, V]) Clear() {
 	e := c.engine()
-	if f := c.loads.Load(); f != nil {
-		f.invalidateAll()
-	}
+	c.invalidateAll()
 	e.Clear()
+	c.invalidateAll()
 }
 
 // Stats returns cumulative statistics. Hits, Misses, Sets, Loads and LoadErrors are only recorded when the cache
@@ -97,9 +100,18 @@ func (c *Cache[K, V]) Stats() Stats {
 	}
 }
 
+// invalidate stops a load of key in flight from storing its result. Every write calls it twice: before changing the
+// table, so that no load can store over the write, and again after, for a load that registered in between. See release.
 func (c *Cache[K, V]) invalidate(h uint64, key K) {
 	if f := c.loads.Load(); f != nil {
 		f.invalidate(h, key)
+	}
+}
+
+// invalidateAll is invalidate for every key.
+func (c *Cache[K, V]) invalidateAll() {
+	if f := c.loads.Load(); f != nil {
+		f.invalidateAll()
 	}
 }
 

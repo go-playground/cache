@@ -3,6 +3,8 @@ package node
 import (
 	"testing"
 	"unsafe"
+
+	"github.com/go-playground/cache/v2/internal/conctest"
 )
 
 // TestNodeIsCompact pins the entry size: K + V + 48 bytes, so int→int entries fill exactly one 64-byte allocation.
@@ -59,5 +61,29 @@ func TestExpiry(t *testing.T) {
 	n.SetExpiresAt(10)
 	if n.IsExpired(9) || !n.IsExpired(10) || n.ExpiresAt() != 10 {
 		t.Fatal("unexpected expiry")
+	}
+}
+
+// Racing readers extend an entry's expiry in any order; the latest instant must win.
+func TestExtendExpiresAtNeverMovesEarlier(t *testing.T) {
+	const readers = 8
+	for range 5000 {
+		n := New(1, 1, 1, 1)
+		n.SetExpiresAt(1)
+		conctest.Race(t, readers, func(r int) { n.ExtendExpiresAt(int64(10+r), 1) })
+		if at := n.ExpiresAt(); at != 10+readers-1 {
+			t.Fatalf("expires at %d, want the latest extension %d", at, 10+readers-1)
+		}
+	}
+}
+
+func TestExtendExpiresAtSkipsExtensionsBelowGranularity(t *testing.T) {
+	n := New(1, 1, 1, 1)
+	n.SetExpiresAt(100)
+	if n.ExtendExpiresAt(109, 10); n.ExpiresAt() != 100 {
+		t.Fatalf("extended to %d by less than the granularity", n.ExpiresAt())
+	}
+	if n.ExtendExpiresAt(110, 10); n.ExpiresAt() != 110 {
+		t.Fatalf("expires at %d, want 110", n.ExpiresAt())
 	}
 }

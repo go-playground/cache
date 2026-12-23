@@ -261,9 +261,7 @@ func (e *Engine[K, V]) touch(n *node.Node[K, V]) bool {
 		return false
 	}
 	if e.expiryMode == expireAfterAccess {
-		if at := addSaturating(now, e.ttl); at-n.ExpiresAt() >= e.accessGranularity {
-			n.SetExpiresAt(at)
-		}
+		n.ExtendExpiresAt(addSaturating(now, e.ttl), e.accessGranularity)
 	}
 	return true
 }

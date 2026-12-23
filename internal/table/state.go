@@ -27,14 +27,15 @@ type stripe struct {
 	_ [xruntime.CacheLine - 8]byte
 }
 
-// state is one generation of the table. It is resized at most once: frozen is set by its single resizer and resized
-// is closed once the successor has been published.
+// state is one generation of the table. It is resized at most once: growing elects its single resizer, which sets
+// frozen once the successor is allocated, and resized is closed once the successor has been published.
 type state[K comparable, V any] struct {
 	buckets    []bucket[K, V]
 	stripes    []stripe
 	n          uint64
 	stripeMask uint64
 	resizeAt   int64
+	growing    atomic.Bool
 	frozen     atomic.Bool
 	resized    chan struct{}
 }

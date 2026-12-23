@@ -167,6 +167,57 @@ func TestGetOrLoadWaitersRetryWhenLeaderIsCanceled(t *testing.T) {
 	if loads.Load() != 2 {
 		t.Fatalf("loads %d, want 2", loads.Load())
 	}
+	// Each GetOrLoad counts its lookup once: the waiter's retry after the leader's cancellation is not another miss.
+	if misses := c.Stats().Misses; misses != 2 {
+		t.Fatalf("misses %d, want 2", misses)
+	}
+}
+
+// TestGetOrLoadAfterInvalidationLoadsAfresh: a load invalidated by Remove or Clear still returns its value to the
+// callers already waiting on it, but a GetOrLoad that starts after the invalidation returned must load afresh rather
+// than share that stale result.
+func TestGetOrLoadAfterInvalidationLoadsAfresh(t *testing.T) {
+	for name, invalidate := range map[string]func(*cache.Cache[string, int]){
+		"Remove": func(c *cache.Cache[string, int]) { c.Remove("k") },
+		"Clear":  func(c *cache.Cache[string, int]) { c.Clear() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newLoadCache()
+			started, release := make(chan struct{}), make(chan struct{})
+			staleDone := make(chan resultext.Result[int, error], 1)
+			go func() {
+				staleDone <- c.GetOrLoad(context.Background(), "k", func(context.Context, string) resultext.Result[int, error] {
+					close(started)
+					<-release
+					return ok(1)
+				})
+			}()
+			<-started
+			invalidate(c)
+
+			freshDone := make(chan resultext.Result[int, error], 1)
+			go func() {
+				freshDone <- c.GetOrLoad(context.Background(), "k", func(context.Context, string) resultext.Result[int, error] {
+					return ok(2)
+				})
+			}()
+			select {
+			case res := <-freshDone:
+				if res.IsErr() || res.Unwrap() != 2 {
+					t.Errorf("GetOrLoad after %s = %v, want a fresh load of 2", name, res)
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("GetOrLoad after %s joined the invalidated load instead of loading afresh", name)
+			}
+			close(release)
+			if res := <-staleDone; res.IsErr() || res.Unwrap() != 1 {
+				t.Fatalf("the invalidated load's caller got %v, want its own result 1", res)
+			}
+			if v := c.Get("k"); v.IsNone() || v.Unwrap() != 2 {
+				t.Fatalf("cached %v, want the fresh load's 2", v)
+			}
+		})
+	}
 }
 
 func TestGetOrLoadPanicPropagates(t *testing.T) {

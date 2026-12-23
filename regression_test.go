@@ -212,6 +212,64 @@ func TestSetThatStartedBeforeLoadIsNotOverwrittenByStaleLoad(t *testing.T) {
 	}
 }
 
+// A Set that completes during a load must win even if its value is gone by the time the load finishes. The key is then
+// absent again, exactly as when the load began, so its mapping alone cannot reveal the Set. As above, the weigher parks
+// the Set between its first invalidation and its write.
+func TestSetEvictedDuringLoadIsNotReplacedByStaleLoad(t *testing.T) {
+	const ttl = time.Second
+	for name, dropValue := range map[string]func(c *cache.Cache[string, int], now *atomic.Int64){
+		"evicted": func(c *cache.Cache[string, int], _ *atomic.Int64) {
+			c.Set("a", 10)
+			c.Set("b", 11)
+			cache.Drain(c)
+		},
+		"expired": func(c *cache.Cache[string, int], now *atomic.Int64) {
+			now.Add(int64(ttl))
+			cache.Drain(c)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWeigher, releaseSet := make(chan struct{}), make(chan struct{})
+			c := lru.NewWeighted[string, int](2, func(_ string, v int) uint32 {
+				if v == 2 {
+					close(inWeigher)
+					<-releaseSet
+				}
+				return 1
+			}).ExpireAfterWrite(ttl).Build()
+			var now atomic.Int64
+			now.Store(1)
+			cache.SetClockForTesting(c, now.Load)
+
+			setDone := make(chan struct{})
+			go func() { c.Set("k", 2); close(setDone) }()
+			<-inWeigher
+
+			loading, releaseLoad, loadDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				c.GetOrLoad(context.Background(), "k", func(context.Context, string) resultext.Result[int, error] {
+					close(loading)
+					<-releaseLoad
+					return ok(1)
+				})
+				close(loadDone)
+			}()
+			<-loading
+			close(releaseSet)
+			<-setDone
+			dropValue(c, &now)
+			if v := c.Get("k"); v.IsSome() {
+				t.Fatalf("setup: k is still cached as %v", v)
+			}
+			close(releaseLoad)
+			<-loadDone
+			if v := c.Get("k"); v.IsSome() {
+				t.Fatalf("load that began before Set(k, 2) returned stored %v afterwards", v)
+			}
+		})
+	}
+}
+
 type panickingErrCtx struct{ context.Context }
 
 func (panickingErrCtx) Err() error { panic("custom context") }
