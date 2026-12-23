@@ -2,7 +2,6 @@ package core
 
 import (
 	"math"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,16 +11,6 @@ import (
 	"github.com/go-playground/cache/v2/internal/readbuf"
 	"github.com/go-playground/cache/v2/internal/table"
 	"github.com/go-playground/cache/v2/internal/xruntime"
-)
-
-const (
-	// shardsPerProc is how many shards an engine gets per processor, so writers to different keys rarely meet.
-	shardsPerProc = 8
-	// minShardEntries is the fewest entries a shard may hold. Keys spread unevenly over shards, which matters more the
-	// smaller they are.
-	minShardEntries = 128
-	// minShardWeight is minShardEntries for weighted caches, whose entries must each fit within one shard.
-	minShardWeight = 1 << 20
 )
 
 // maxReservedEntries bounds how much of the index is reserved at build. Capacities up to it, which covers nearly all
@@ -64,6 +53,9 @@ type shard[K comparable, V any] struct {
 	pending   Evictions[K, V]
 	evictions uint64
 
+	// retired is set once the shard was merged into another: nobody may write to it or its nodes through it any more.
+	retired bool
+
 	now          int64
 	sweepCursor  uint64
 	nextSweep    atomic.Int64
@@ -73,35 +65,10 @@ type shard[K comparable, V any] struct {
 	_ [xruntime.CacheLine]byte
 }
 
-// shardsFor returns how many shards, a power of two, suit capacity and the processors available.
-func shardsFor(capacity uint64, weighted bool) uint64 {
-	if shardsForTesting != 0 {
-		return shardsForTesting
-	}
-	least := uint64(minShardEntries)
-	if weighted {
-		least = minShardWeight
-	}
-	want := uint64(runtime.GOMAXPROCS(0) * shardsPerProc)
-	n := uint64(1)
-	for n < want && capacity/(2*n) >= least {
-		n *= 2
-	}
-	return n
-}
-
-// shardCapacity returns shard i's share of capacity over n shards; the shares sum to exactly capacity.
-func shardCapacity(capacity, n, i uint64) uint64 {
-	if i < capacity%n {
-		return capacity/n + 1
-	}
-	return capacity / n
-}
-
-func (s *shard[K, V]) init(e *Engine[K, V], cfg Config[K, V], capacity uint64) {
+func (s *shard[K, V]) init(e *Engine[K, V], capacity uint64, shards int) {
 	s.e = e
-	s.policy = cfg.newPolicy(capacity)
-	s.table = newTable(cfg, capacity, len(e.shards))
+	s.policy = e.cfg.newPolicy(capacity)
+	s.table = newTable(e.cfg, capacity, shards)
 	if e.direct {
 		// Reads hold mu and apply to the policy immediately.
 	} else if inline, ok := s.policy.(policy.InlineAccessor[K, V]); ok {
@@ -126,24 +93,6 @@ func newTable[K comparable, V any](cfg Config[K, V], capacity uint64, shards int
 	return table.NewUnsynchronized[K, V](min(bound, maxReservedEntries/shards), bound)
 }
 
-// lookup returns the node mapped to k and its item, or nil and nil. Only when the node was sealed after being found does
-// it lock, to see what replaced it.
-func (s *shard[K, V]) lookup(h uint64, k K) (*node.Node[K, V], *node.Item[V]) {
-	n := s.table.Get(h, k)
-	if n == nil {
-		return nil, nil
-	}
-	if it := n.Item(); it != nil {
-		return n, it
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if n = s.table.Get(h, k); n == nil {
-		return nil, nil
-	}
-	return n, n.Item()
-}
-
 // recordAccess records a read or overwrite of n without waiting for any lock.
 func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) Evictions[K, V] {
 	if s.inline != nil {
@@ -161,7 +110,7 @@ func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) Evictions[K, V] {
 // trySweep sweeps if one is due and mu is free, so that a shard which is only ever overwritten still reclaims expired
 // entries.
 func (s *shard[K, V]) trySweep(now int64) Evictions[K, V] {
-	if s.e.expiryMode == expireNever || now < s.nextSweep.Load() || !s.mu.TryLock() {
+	if s.e.expiryMode == expireNever || now < s.nextSweep.Load() || !s.tryLock() {
 		return nil
 	}
 	return s.unlockAt(now)
@@ -176,14 +125,26 @@ func (s *shard[K, V]) tryDrainReads() Evictions[K, V] {
 		return nil
 	}
 	defer s.e.draining.Store(false)
-	if !s.mu.TryLock() {
+	if !s.tryLock() {
 		return nil
 	}
 	s.reads.DrainWhile(s.onReadFn, s.unwantedFn)
 	return s.unlock()
 }
 
-// lock acquires mu for a write.
+// tryLock acquires mu if it is free and s is not retired.
+func (s *shard[K, V]) tryLock() bool {
+	if !s.mu.TryLock() {
+		return false
+	}
+	if s.retired {
+		s.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// lock acquires mu for a write. The caller must check retired.
 //
 // While reads of the shard do not collide its buffer has a single stripe, which is applied first so that evictions see every earlier access. Once they do collide, writes leave the stripes to the
 // readers that fill them: visiting every core's stripe under mu made mixed workloads up to 2.7x slower.
@@ -212,9 +173,9 @@ func (s *shard[K, V]) wait() {
 	s.mu.Lock()
 }
 
-// drainReads applies every buffered read. Requires mu.
+// drainReads applies buffered reads, unless s is retired: its nodes then belong to another shard's policy. Requires mu.
 func (s *shard[K, V]) drainReads() {
-	if s.reads != nil {
+	if s.reads != nil && !s.retired {
 		s.reads.Drain(s.onReadFn)
 	}
 }
@@ -283,14 +244,6 @@ func (s *shard[K, V]) sealExpired(n *node.Node[K, V], now int64) *node.Item[V] {
 		return it
 	}
 	return nil
-}
-
-// expire reclaims n, which a reader found expired, unless a writer unmapped or overwrote it first. Hot expired keys are
-// thus freed immediately rather than by the sweep, and later reads of them miss without locking.
-func (s *shard[K, V]) expire(n *node.Node[K, V]) Evictions[K, V] {
-	s.lock()
-	s.reclaim(n, s.e.now())
-	return s.unlock()
 }
 
 // reclaim evicts n if it is mapped and has expired by now, reporting whether it did. Requires mu.

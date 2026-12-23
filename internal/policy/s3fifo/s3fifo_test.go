@@ -383,7 +383,7 @@ func TestClearCallsFnForAllAndForgetsGhost(t *testing.T) {
 	assertContents(t, p, snapshot{small: []kf{{3, 0}}, main: []kf{{1, 0}}, ghost: ghostOf(p, hashOf(2))})
 	var cleared []int
 	p.Clear(func(n *node.Node[int, int]) { cleared = append(cleared, n.Key) })
-	assertKeys(t, "cleared", cleared, []int{3, 1})
+	assertKeys(t, "cleared", cleared, []int{1, 3})
 	if p.Weight() != 0 {
 		t.Fatalf("weight %d after clear", p.Weight())
 	}

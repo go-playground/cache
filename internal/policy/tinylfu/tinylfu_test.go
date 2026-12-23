@@ -394,7 +394,7 @@ func TestClear(t *testing.T) {
 	f.p.Clear(func(n *testNode) { cleared = append(cleared, n.Key) })
 	checkInvariants(t, f.p)
 
-	if want := []int{4, 3, 2, 1}; !slices.Equal(cleared, want) {
+	if want := []int{2, 1, 3, 4}; !slices.Equal(cleared, want) {
 		t.Errorf("cleared %v, want %v", cleared, want)
 	}
 	if f.p.Weight() != 0 || f.p.count != 0 {

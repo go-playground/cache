@@ -132,7 +132,7 @@ func (m *model) remove(key int) {
 
 func (m *model) clear() []int {
 	var keys []int
-	for _, l := range m.levels() {
+	for _, l := range slices.Backward(m.levels()) {
 		keys = append(keys, l.keys...)
 	}
 	m.b, m.weight, m.accesses = nil, 0, 0

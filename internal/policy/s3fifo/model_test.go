@@ -117,7 +117,7 @@ func (m *model) ghostRemove(h uint64) bool {
 
 func (m *model) clear() []int {
 	var keys []int
-	for _, e := range append(slices.Clone(m.small), m.main...) {
+	for _, e := range append(slices.Clone(m.main), m.small...) {
 		keys = append(keys, e.key)
 	}
 	m.small, m.main = nil, nil

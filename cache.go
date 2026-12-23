@@ -16,9 +16,10 @@
 //     and overwrites that keep an entry's weight, are lock-free, so under contention recency and frequency are
 //     approximate.
 //
-// Capacity is enforced per shard. As keys spread unevenly, a cache with several shards may evict an entry shortly before
-// it is full, and an entry heavier than one shard's share is not retained. Weighted caches are only split once each
-// share is at least 1<<20.
+// As keys spread unevenly, a cache with several shards may evict an entry shortly before it is full. A weighted cache
+// merges shards when an entry turns out too heavy for them, so any entry up to the whole capacity fits. Merging briefly
+// blocks writers, and a cache whose entries each take a large part of its capacity is left with few shards and so more
+// contention between writers.
 package cache
 
 import (

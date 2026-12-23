@@ -444,7 +444,7 @@ func TestClearCallsFnForAllAndResets(t *testing.T) {
 	p.Access(nodes[2])
 	var cleared []int
 	p.Clear(func(n *node.Node[int, int]) { cleared = append(cleared, n.Key) })
-	assertKeys(t, "cleared", cleared, []int{3, 1, 2})
+	assertKeys(t, "cleared", cleared, []int{2, 3, 1})
 	if p.Weight() != 0 || p.accesses != 0 {
 		t.Fatal("clear left state behind")
 	}

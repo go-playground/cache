@@ -62,19 +62,21 @@ func oneShard(t testing.TB) {
 func checkInvariants(t testing.TB, e *Engine[int, int]) {
 	t.Helper()
 	e.Drain()
+	l := e.layout.Load()
 	var capacity uint64
-	for i := range e.shards {
-		capacity += shardCapacity(e.capacity, uint64(len(e.shards)), uint64(i))
-		checkShard(t, e, i)
+	for i := range l.shards {
+		share := shardCapacity(e.capacity, uint64(len(l.shards)), uint64(i))
+		capacity += share
+		checkShard(t, l, i, share)
 	}
 	if capacity != e.capacity {
 		t.Fatalf("shards share capacity %d, want %d", capacity, e.capacity)
 	}
 }
 
-func checkShard(t testing.TB, e *Engine[int, int], i int) {
+func checkShard(t testing.TB, l *layout[int, int], i int, share uint64) {
 	t.Helper()
-	s := &e.shards[i]
+	s := &l.shards[i]
 	var mapped int
 	var weight uint64
 	s.table.Range(func(n *node.Node[int, int]) bool {
@@ -83,7 +85,7 @@ func checkShard(t testing.TB, e *Engine[int, int], i int) {
 		if !n.InPolicy() {
 			t.Fatalf("mapped node %d is not tracked by the policy", n.Key)
 		}
-		if e.shard(n.Hash) != s {
+		if l.shard(n.Hash) != s {
 			t.Fatalf("node %d is in the wrong shard", n.Key)
 		}
 		return true
@@ -94,8 +96,11 @@ func checkShard(t testing.TB, e *Engine[int, int], i int) {
 	if weight != s.policy.Weight() {
 		t.Fatalf("mapped weight %d != policy weight %d", weight, s.policy.Weight())
 	}
-	if capacity := shardCapacity(e.capacity, uint64(len(e.shards)), uint64(i)); weight > capacity {
-		t.Fatalf("weight %d exceeds shard capacity %d", weight, capacity)
+	if weight > share {
+		t.Fatalf("weight %d exceeds the shard's share %d", weight, share)
+	}
+	if s.retired {
+		t.Fatal("current shard is retired")
 	}
 }
 
@@ -540,15 +545,15 @@ func TestSweepReclaimsExpiredEntriesIncrementally(t *testing.T) {
 	}
 	clk.Advance(2 * time.Second)
 
-	cursor := e.shards[0].sweepCursor
+	cursor := e.layout.Load().shards[0].sweepCursor
 	e.Set(-1, -1)
 	e.Set(-2, -2)
-	if e.shards[0].sweepCursor == cursor {
+	if e.layout.Load().shards[0].sweepCursor == cursor {
 		t.Fatal("first maintenance after expiry should sweep")
 	}
-	cursor = e.shards[0].sweepCursor
+	cursor = e.layout.Load().shards[0].sweepCursor
 	e.Set(-3, -3)
-	if e.shards[0].sweepCursor != cursor {
+	if e.layout.Load().shards[0].sweepCursor != cursor {
 		t.Fatal("a second sweep within sweepInterval must not run")
 	}
 
@@ -557,7 +562,7 @@ func TestSweepReclaimsExpiredEntriesIncrementally(t *testing.T) {
 		clk.Advance(time.Duration(sweepInterval))
 		e.Set(-4, -4)
 		maintenances++
-		if maintenances > e.shards[0].table.Buckets() {
+		if maintenances > e.layout.Load().shards[0].table.Buckets() {
 			t.Fatalf("only %d of %d expired entries reclaimed after %d sweeps", expired.Load(), n, maintenances)
 		}
 	}
@@ -576,9 +581,9 @@ func TestSweepRunsExtraRoundsWhenMostlyExpired(t *testing.T) {
 		e.Set(i, i)
 	}
 	clk.Advance(2 * time.Second)
-	before := e.shards[0].sweepCursor
+	before := e.layout.Load().shards[0].sweepCursor
 	e.Set(-1, -1)
-	if scanned := e.shards[0].sweepCursor - before; scanned != sweepBuckets*sweepMaxRounds {
+	if scanned := e.layout.Load().shards[0].sweepCursor - before; scanned != sweepBuckets*sweepMaxRounds {
 		t.Fatalf("scanned %d buckets, want %d when every round is mostly expired", scanned, sweepBuckets*sweepMaxRounds)
 	}
 }
@@ -671,7 +676,7 @@ func TestExpireLeavesAnEntryRevivedInPlace(t *testing.T) {
 	clk.Advance(2 * time.Second)
 	n := e.Mapped(e.Hash(1), 1)
 	e.Set(1, 2)
-	if evs := e.shard(n.Hash).expire(n); len(evs) != 0 {
+	if evs := e.expire(n); len(evs) != 0 {
 		t.Fatalf("evicted %v", evs)
 	}
 	if v := e.Get(1); v.IsNone() || v.Unwrap() != 2 {
@@ -750,7 +755,7 @@ func TestOverwritesAloneReclaimExpiredEntries(t *testing.T) {
 				e.Set(0, 0)
 				clk.Advance(time.Duration(sweepInterval))
 			}
-			if got := e.shards[0].table.Len(); got != 1 {
+			if got := e.layout.Load().shards[0].table.Len(); got != 1 {
 				t.Fatalf("%d entries mapped, want only the live one", got)
 			}
 		})

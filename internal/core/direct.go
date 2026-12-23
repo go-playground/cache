@@ -54,7 +54,8 @@ func (e *Engine[K, V]) Direct() bool {
 	return e.direct
 }
 
-func (e *Engine[K, V]) getDirect(s *shard[K, V], h uint64, k K) optionext.Option[V] {
+func (e *Engine[K, V]) getDirect(h uint64, k K) optionext.Option[V] {
+	s := e.layout.Load().shard(h)
 	s.mu.Lock()
 	n := s.table.Get(h, k)
 	if n == nil {
@@ -65,7 +66,7 @@ func (e *Engine[K, V]) getDirect(s *shard[K, V], h uint64, k K) optionext.Option
 	it := n.Inline()
 	if e.expiryMode != expireNever && !e.touch(it) {
 		s.mu.Unlock()
-		e.Notify(s.expire(n))
+		e.Notify(e.expire(n))
 		e.recordMiss()
 		return optionext.None[V]()
 	}
@@ -76,7 +77,8 @@ func (e *Engine[K, V]) getDirect(s *shard[K, V], h uint64, k K) optionext.Option
 	return optionext.Some(v)
 }
 
-func (e *Engine[K, V]) peekDirect(s *shard[K, V], h uint64, k K) optionext.Option[V] {
+func (e *Engine[K, V]) peekDirect(h uint64, k K) optionext.Option[V] {
+	s := e.layout.Load().shard(h)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.table.Get(h, k)
@@ -91,7 +93,7 @@ func (e *Engine[K, V]) peekDirect(s *shard[K, V], h uint64, k K) optionext.Optio
 func (e *Engine[K, V]) setDirect(h uint64, k K, v V) Evictions[K, V] {
 	w := e.weigh(k, v)
 	now, at := e.expiry(k, v)
-	s := e.shard(h)
+	s := e.layout.Load().shard(h)
 	s.mu.Lock()
 	n := s.table.Get(h, k)
 	if n != nil && n.Weight == w {

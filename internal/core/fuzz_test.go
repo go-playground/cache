@@ -113,6 +113,7 @@ type fuzzConfig struct {
 	expiry   expiryMode
 	capacity uint64
 	workers  int
+	shards   uint64 // 0 for automatic
 }
 
 // decodeConfig reads the engine configuration from the two header bytes.
@@ -124,6 +125,7 @@ func decodeConfig(a, b byte) fuzzConfig {
 		expiry:   expiryMode(a >> 4 & 3),
 		workers:  []int{2, 3, 4, 8}[a>>6],
 		capacity: []uint64{0, 1, 2, 5, 16, 40, 100, 1 << 12}[b&7],
+		shards:   []uint64{0, 2, 4, 8}[b>>3&3],
 	}
 }
 
@@ -163,6 +165,8 @@ func newEngineFuzz(c fuzzConfig) *engineFuzz {
 	if c.direct {
 		modeForTesting = modeDirect
 	}
+	defer func(n uint64) { shardsForTesting = n }(shardsForTesting)
+	shardsForTesting = c.shards
 	f.e = NewEngine(cfg)
 	f.e.SetClockForTesting(f.clk.Now)
 	return f
@@ -339,7 +343,7 @@ func (f *engineFuzz) checkKey(t testing.TB, k int, logs []*engineLog, evictions 
 
 func FuzzEngineConcurrent(f *testing.F) {
 	for header := range 256 {
-		f.Add(randomSchedule(byte(header), byte(header>>2+header), 1024))
+		f.Add(randomSchedule(byte(header), byte(header>>2+header*5), 1024))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) { runConcurrentEngine(t, data) })
 }
@@ -351,7 +355,7 @@ func TestEngineConcurrentSchedules(t *testing.T) {
 	}
 	for capacity := range capacities {
 		for header := range 256 {
-			runConcurrentEngine(t, randomSchedule(byte(header), byte(capacity), 4096))
+			runConcurrentEngine(t, randomSchedule(byte(header), byte(capacity|header%4<<3), 4096))
 		}
 	}
 }

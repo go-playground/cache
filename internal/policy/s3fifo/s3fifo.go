@@ -102,10 +102,10 @@ func (p *Policy[K, V]) Remove(n *node.Node[K, V]) {
 	*p.queueWeight(n.Slot()) -= uint64(n.Weight)
 }
 
-// Clear stops tracking every node, calling fn for each, small queue first, and forgets the ghost queue.
+// Clear stops tracking every node, calling fn for each, main queue first, and forgets the ghost queue.
 func (p *Policy[K, V]) Clear(fn func(n *node.Node[K, V])) {
-	p.small.Clear(fn)
 	p.main.Clear(fn)
+	p.small.Clear(fn)
 	p.ghost.reset()
 	p.smallWeight, p.mainWeight = 0, 0
 }

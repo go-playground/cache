@@ -171,7 +171,7 @@ func (m *model) remove(key int) {
 
 func (m *model) clear() []int {
 	var keys []int
-	for q := range m.queues {
+	for q := len(m.queues) - 1; q >= 0; q-- {
 		for _, e := range m.queues[q] {
 			keys = append(keys, e.key)
 		}

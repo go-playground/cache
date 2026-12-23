@@ -133,10 +133,10 @@ func (p *Policy[K, V]) Remove(n *node.Node[K, V]) {
 	p.unlink(n)
 }
 
-// Clear stops tracking every node, calling fn for each, window first, then probation and protected, each from most
-// to least recently used. The window size is reset; the frequency sketch is kept.
+// Clear stops tracking every node, calling fn for each, protected first, then probation and window, each from most to
+// least recently used. The window size is reset; the frequency sketch is kept.
 func (p *Policy[K, V]) Clear(fn func(n *node.Node[K, V])) {
-	for q := range p.queues {
+	for q := len(p.queues) - 1; q >= 0; q-- {
 		p.queues[q].Clear(fn)
 	}
 	p.weights = [3]uint64{}

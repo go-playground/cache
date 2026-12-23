@@ -88,9 +88,9 @@ func (p *Policy[K, V]) Remove(n *node.Node[K, V]) {
 	p.weight -= uint64(n.Weight)
 }
 
-// Clear stops tracking every node, calling fn for each from lowest to highest frequency, and resets aging.
+// Clear stops tracking every node, calling fn for each from highest to lowest frequency, and resets aging.
 func (p *Policy[K, V]) Clear(fn func(n *node.Node[K, V])) {
-	for i := p.head; i != none; i = p.b[i].next {
+	for i := p.tail; i != none; i = p.b[i].prev {
 		p.b[i].q.Clear(fn)
 	}
 	clear(p.b)

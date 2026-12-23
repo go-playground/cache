@@ -28,7 +28,7 @@ type Policy[K comparable, V any] interface {
 	// Remove stops tracking n, which is tracked by the policy.
 	Remove(n *node.Node[K, V])
 
-	// Clear stops tracking every node, calling fn for each.
+	// Clear stops tracking every node, calling fn for each, starting with those the policy would keep longest.
 	Clear(fn func(n *node.Node[K, V]))
 
 	// Weight returns the total weight of the tracked nodes.
