@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestAddThenDrainReturnsEveryAddedEvent(t *testing.T) {
@@ -111,6 +112,21 @@ func TestSingleProducerNeverGrows(t *testing.T) {
 
 func TestContentionGrowsStripesUpToProcessors(t *testing.T) {
 	b := New[int]()
+	contend(b)
+	// On a busy machine the goroutines of a round may never run at the same time, and so never collide.
+	for deadline := time.Now().Add(10 * time.Second); b.Stripes() < min(2, b.maxStripes) && time.Now().Before(deadline); {
+		contend(b)
+	}
+	if runtime.GOMAXPROCS(0) > 1 && b.Stripes() == 1 {
+		t.Fatal("contended buffer never grew")
+	}
+	if b.Stripes() > b.maxStripes {
+		t.Fatalf("grew to %d stripes, max %d", b.Stripes(), b.maxStripes)
+	}
+}
+
+// contend adds to and drains b from more goroutines than there are processors.
+func contend(b *Buffer[int]) {
 	v := 1
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -125,12 +141,6 @@ func TestContentionGrowsStripesUpToProcessors(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if runtime.GOMAXPROCS(0) > 1 && b.Stripes() == 1 {
-		t.Fatal("contended buffer never grew")
-	}
-	if b.Stripes() > b.maxStripes {
-		t.Fatalf("grew to %d stripes, max %d", b.Stripes(), b.maxStripes)
-	}
 }
 
 func TestNextPow2(t *testing.T) {
