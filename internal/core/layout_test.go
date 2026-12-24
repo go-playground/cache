@@ -1,10 +1,12 @@
 package core
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 )
 
 const testShards = 8
@@ -51,6 +53,17 @@ func TestEntriesUpToTheWholeCapacityAreRetained(t *testing.T) {
 			checkInvariants(t, e)
 		})
 	}
+}
+
+func TestMergedShardsAreFreed(t *testing.T) {
+	e := newSharded(t, policies()[0])
+	retired := weak.Make(&e.layout.Load().shards[0])
+	e.Set(-1, 8000)
+	runtime.GC()
+	if retired.Value() != nil {
+		t.Error("the engine keeps shards in memory after merging them")
+	}
+	runtime.KeepAlive(e)
 }
 
 func TestMergingKeepsEveryEntry(t *testing.T) {

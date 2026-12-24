@@ -86,11 +86,20 @@ func (d *Deque[K, V]) PopBack() *node.Node[K, V] {
 
 // MoveToFront moves n, which must be in this deque, to the front.
 func (d *Deque[K, V]) MoveToFront(n *node.Node[K, V]) {
-	if d.head == n {
+	prev, next := n.Prev(), n.Next()
+	if prev == nil {
 		return
 	}
-	d.Remove(n)
-	d.PushFront(n)
+	prev.SetNext(next)
+	if next == nil {
+		d.tail = prev
+	} else {
+		next.SetPrev(prev)
+	}
+	n.SetPrev(nil)
+	n.SetNext(d.head)
+	d.head.SetPrev(n)
+	d.head = n
 }
 
 // MoveToBack moves n, which must be in this deque, to the back.

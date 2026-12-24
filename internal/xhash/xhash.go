@@ -44,13 +44,11 @@ func kindOf[K comparable]() kind {
 }
 
 // Hash returns a well mixed 64-bit hash of k.
-func (h Hasher[K]) Hash(k K) uint64 {
-	switch h.kind {
-	case kindInt:
+func (h *Hasher[K]) Hash(k K) uint64 {
+	if h.kind == kindInt {
 		return mix(h.intSeed ^ toUint64(k))
-	default:
-		return maphash.Comparable(h.seed, k)
 	}
+	return maphash.Comparable(h.seed, k)
 }
 
 func toUint64[K comparable](k K) uint64 {

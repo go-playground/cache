@@ -94,6 +94,19 @@ func TestMoves(t *testing.T) {
 	expect(t, &d, 1, 2, 3)
 }
 
+func TestMoveToFrontFromEveryPosition(t *testing.T) {
+	for i := range 3 {
+		d := New[int, int]()
+		ns := nodes(1, 2, 3)
+		for _, n := range ns {
+			d.PushBack(n)
+		}
+		d.MoveToFront(ns[i])
+		want := slices.Insert(slices.Delete([]int{1, 2, 3}, i, i+1), 0, i+1)
+		expect(t, &d, want...)
+	}
+}
+
 func TestReplaceKeepsPosition(t *testing.T) {
 	for i := range 3 {
 		d := New[int, int]()

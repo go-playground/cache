@@ -169,7 +169,8 @@ func TestAdvUncomparableInterfaceKeyPanics(t *testing.T) {
 					t.Fatalf("Hash(%T) recovered %v, want a runtime unhashable type error", k, r)
 				}
 			}()
-			New[any]().Hash(k)
+			h := New[any]()
+			h.Hash(k)
 		}()
 	}
 }

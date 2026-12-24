@@ -59,10 +59,16 @@ func (c *Cache[K, V]) Get(key K) optionext.Option[V] {
 func (c *Cache[K, V]) Set(key K, value V) {
 	e := c.engine()
 	h := e.Hash(key)
-	c.invalidate(h, key)
+	if c.loads.Load() != nil {
+		c.invalidate(h, key)
+	}
 	evs := e.SetHashed(h, key, value)
-	c.invalidate(h, key)
-	e.Notify(evs)
+	if c.loads.Load() != nil {
+		c.invalidate(h, key)
+	}
+	if len(evs) > 0 {
+		e.Notify(evs)
+	}
 }
 
 // Remove removes key if present. A GetOrLoad for key that is in flight will not store its result.

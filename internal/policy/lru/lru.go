@@ -39,6 +39,10 @@ func (p *Policy[K, V]) Access(n *node.Node[K, V]) {
 
 // Update replaces old with n and marks n as the most recently used node, then evicts until within capacity.
 func (p *Policy[K, V]) Update(old, n *node.Node[K, V], evict policy.EvictFunc[K, V]) {
+	if old == n { // Updated in place, so its weight is unchanged.
+		p.q.MoveToFront(n)
+		return
+	}
 	p.q.Replace(old, n)
 	p.q.MoveToFront(n)
 	p.weight -= uint64(old.Weight)

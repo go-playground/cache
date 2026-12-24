@@ -58,6 +58,8 @@ type Engine[K comparable, V any] struct {
 	capacity uint64
 	weigher  func(K, V) uint32
 	direct   bool
+	// only is the direct mode's single shard. It is nil otherwise, as it would keep shards alive once merged away.
+	only *shard[K, V]
 
 	expiryMode        expiryMode
 	ttl               int64
@@ -113,7 +115,11 @@ func NewEngine[K comparable, V any](cfg Config[K, V]) *Engine[K, V] {
 	if !e.direct {
 		n = shardsFor(cfg.capacity, cfg.weigher != nil)
 	}
-	e.layout.Store(newLayout(e, n))
+	l := newLayout(e, n)
+	e.layout.Store(l)
+	if e.direct {
+		e.only = &l.shards[0]
+	}
 	return e
 }
 
@@ -133,7 +139,11 @@ func (e *Engine[K, V]) Hash(k K) uint64 {
 
 // Get returns the live value for k.
 func (e *Engine[K, V]) Get(k K) optionext.Option[V] {
-	return e.GetHashed(e.hasher.Hash(k), k)
+	h := e.hasher.Hash(k)
+	if e.direct {
+		return e.getDirect(h, k)
+	}
+	return e.GetHashed(h, k)
 }
 
 // GetHashed is Get with a precomputed hash.
