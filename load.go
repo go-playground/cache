@@ -41,8 +41,8 @@ type Loader[K comparable, V any] func(ctx context.Context, key K) resultext.Resu
 //   - Concurrent callers missing the same key share a single load.
 //   - Errors are returned to every waiting caller and never cached.
 //   - A caller whose ctx is done stops waiting and returns ctx.Err() without affecting the load. If a load fails
-//     because the loading caller's own ctx was done, the remaining waiters retry rather than inheriting that
-//     cancellation.
+//     with the error of the loading caller's own ctx, or its context.Cause, the remaining waiters retry rather than
+//     inheriting that cancellation.
 //   - If key is Set, Removed or the cache Cleared while the load is in flight, the loaded value is returned but not
 //     stored, so a stale load never overwrites a newer write or resurrects a removed key.
 //   - If load panics, waiters receive a *LoadPanicError and the panic propagates in the loading caller. If it calls
@@ -174,8 +174,8 @@ func (f *inflight[K, V]) lead(ctx context.Context, e *core.Engine[K, V], s *load
 			}
 		}()
 		cl.res = load(ctx, key)
-		// ctx.Err is user code too (custom contexts), so it stays inside the guard: a panic here must still release.
-		cl.leaderCanceled = cl.res.IsErr() && ctx.Err() != nil
+		// Contexts and errors are user code too, so this stays inside the guard: a panic here must still release.
+		cl.leaderCanceled = cl.res.IsErr() && canceledBy(ctx, cl.res.Err())
 		if cl.res.IsOk() {
 			// Runs the user's weigher and expiry function, so it must happen before taking the shard lock.
 			n = e.NewNode(h, key, cl.res.Unwrap())
@@ -186,6 +186,12 @@ func (f *inflight[K, V]) lead(ctx context.Context, e *core.Engine[K, V], s *load
 		return
 	}
 	f.release(e, s, key, cl, n, load)
+}
+
+// canceledBy reports whether err is due to ctx being done.
+func canceledBy(ctx context.Context, err error) bool {
+	done := ctx.Err()
+	return done != nil && (errors.Is(err, done) || errors.Is(err, context.Cause(ctx)))
 }
 
 // release stores n unless the call was invalidated or the key's mapping changed, then wakes waiters. loaded is nil

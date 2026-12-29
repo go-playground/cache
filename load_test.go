@@ -3,6 +3,7 @@ package cache_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -312,5 +313,53 @@ func TestGetOrLoadConcurrentWithRemoveNeverResurrects(t *testing.T) {
 	}
 	if c.Get("k").IsSome() {
 		t.Fatal("key resurrected")
+	}
+}
+
+// TestGetOrLoadSharesUnrelatedErrorsOfACanceledLeader: waiters retry only if the leader's cancellation is what failed
+// the load, not if the load failed on its own while the leader happened to be canceled.
+func TestGetOrLoadSharesUnrelatedErrorsOfACanceledLeader(t *testing.T) {
+	cause := errors.New("shutting down")
+	for _, tc := range []struct {
+		name  string
+		err   func(ctx context.Context) error
+		retry bool
+	}{
+		{"unrelated", func(context.Context) error { return errBoom }, false},
+		{"canceled", func(ctx context.Context) error { return ctx.Err() }, true},
+		{"wrapped", func(ctx context.Context) error { return fmt.Errorf("query: %w", ctx.Err()) }, true},
+		{"cause", context.Cause, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLoadCache()
+			ctx, cancel := context.WithCancelCause(context.Background())
+			started, release := make(chan struct{}), make(chan struct{})
+			go c.GetOrLoad(ctx, "k", func(ctx context.Context, _ string) resultext.Result[int, error] {
+				close(started)
+				<-release
+				return resultext.Err[int](tc.err(ctx))
+			})
+			<-started
+
+			retried := false
+			waiter := make(chan resultext.Result[int, error])
+			go func() {
+				waiter <- c.GetOrLoad(context.Background(), "k", func(context.Context, string) resultext.Result[int, error] {
+					retried = true
+					return ok(7)
+				})
+			}()
+			time.Sleep(20 * time.Millisecond)
+			cancel(cause)
+			close(release)
+
+			res := <-waiter
+			if retried != tc.retry {
+				t.Fatalf("retried %t, want %t", retried, tc.retry)
+			}
+			if !tc.retry && !errors.Is(res.Err(), errBoom) {
+				t.Fatalf("waiter got %v, want the leader's error", res)
+			}
+		})
 	}
 }
