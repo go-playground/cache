@@ -1,7 +1,7 @@
-// Package readbuf is a striped, lossy, multi-producer single-consumer buffer of read events.
+// Package readbuf is a striped, lossy, multi-producer single-consumer buffer of read and overwrite events.
 //
-// Producers never block: when a stripe is full or contended the event is dropped, which is acceptable because read
-// events only inform eviction heuristics. Each processor (P) writes its own stripe, so cores rarely share cache lines.
+// Producers never block: when a stripe is full or contended the event is dropped, which is acceptable because they
+// only inform eviction heuristics. Each processor (P) writes its own stripe, so cores rarely share cache lines.
 package readbuf
 
 import (
@@ -29,8 +29,12 @@ type ring[T any] struct {
 	head atomic.Uint64
 	_    [xruntime.CacheLine - 8]byte
 	tail atomic.Uint64
-	_    [xruntime.CacheLine - 8]byte
-	buf  [ringSize]atomic.Pointer[T]
+	// overwrites tells which events of buf are overwrites. Whoever owns a slot, first its producer and then the consumer,
+	// owns its flag too, which is false while the slot is free so that reads need not write it. It shares the cache line of
+	// tail, which both write or read anyway.
+	overwrites [ringSize]bool
+	_          [xruntime.CacheLine - 8 - ringSize]byte
+	buf        [ringSize]atomic.Pointer[T]
 }
 
 // Buffer is a striped lossy buffer of *T.
@@ -51,8 +55,8 @@ func New[T any]() *Buffer[T] {
 	return b
 }
 
-// Add records x into the calling processor's stripe.
-func (b *Buffer[T]) Add(x *T) Result {
+// Add records a read or overwrite of x into the calling processor's stripe.
+func (b *Buffer[T]) Add(x *T, overwrite bool) Result {
 	stripes := *b.stripes.Load()
 	r := stripes[xruntime.Pid()&(len(stripes)-1)]
 	t := r.tail.Load()
@@ -63,7 +67,11 @@ func (b *Buffer[T]) Add(x *T) Result {
 		b.grow(len(stripes))
 		return Dropped
 	}
-	r.buf[t&(ringSize-1)].Store(x)
+	i := t & (ringSize - 1)
+	if overwrite {
+		r.overwrites[i] = true
+	}
+	r.buf[i].Store(x)
 	return Added
 }
 
@@ -91,15 +99,16 @@ func (b *Buffer[T]) Stripes() int {
 	return len(*b.stripes.Load())
 }
 
-// Drain calls fn for every buffered event. Must only be called by one consumer at a time.
-func (b *Buffer[T]) Drain(fn func(*T)) {
+// Drain calls fn for every buffered event, telling whether it is an overwrite. Must only be called by one consumer
+// at a time.
+func (b *Buffer[T]) Drain(fn func(x *T, overwrite bool)) {
 	for _, r := range *b.stripes.Load() {
 		r.drain(fn)
 	}
 }
 
 // DrainWhile is Drain, stopping before any stripe for which more reports false.
-func (b *Buffer[T]) DrainWhile(fn func(*T), more func() bool) {
+func (b *Buffer[T]) DrainWhile(fn func(x *T, overwrite bool), more func() bool) {
 	for _, r := range *b.stripes.Load() {
 		if !more() {
 			return
@@ -108,17 +117,22 @@ func (b *Buffer[T]) DrainWhile(fn func(*T), more func() bool) {
 	}
 }
 
-func (r *ring[T]) drain(fn func(*T)) {
+func (r *ring[T]) drain(fn func(x *T, overwrite bool)) {
 	h, t := r.head.Load(), r.tail.Load()
 	for ; h != t; h++ {
-		slot := &r.buf[h&(ringSize-1)]
+		i := h & (ringSize - 1)
+		slot := &r.buf[i]
 		x := slot.Load()
 		if x == nil {
 			// A producer claimed the slot but has not yet published; resume from here next drain.
 			break
 		}
+		overwrite := r.overwrites[i]
+		if overwrite {
+			r.overwrites[i] = false
+		}
 		slot.Store(nil)
-		fn(x)
+		fn(x, overwrite)
 	}
 	r.head.Store(h)
 }

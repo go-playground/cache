@@ -235,7 +235,7 @@ func TestRetiredShardsAreLeftAlone(t *testing.T) {
 				t.Fatal("locked a retired shard")
 			}
 			for range 1000 {
-				old.recordAccess(n)
+				old.recordAccess(n, false)
 			}
 			if e.Get(1).IsNone() {
 				t.Fatal("entry lost")

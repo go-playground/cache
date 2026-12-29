@@ -68,6 +68,10 @@ func (p *Policy[K, V]) Access(n *node.Node[K, V]) {
 // within capacity.
 func (p *Policy[K, V]) Update(old, n *node.Node[K, V], evict policy.EvictFunc[K, V]) {
 	r := p.find(old)
+	if old == n { // Updated in place, so its weight is unchanged.
+		p.b[r].q.MoveToFront(n)
+		return
+	}
 	p.b[r].q.Replace(old, n)
 	p.b[r].q.MoveToFront(n)
 	n.SetSlot(uint32(r))

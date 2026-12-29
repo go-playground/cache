@@ -37,7 +37,7 @@ type shard[K comparable, V any] struct {
 
 	onEvictFn policy.EvictFunc[K, V]
 	onSweepFn func(*node.Node[K, V])
-	onReadFn  func(*node.Node[K, V])
+	onReadFn  func(n *node.Node[K, V], overwrite bool)
 	// unwantedFn reports whether no writer waits for mu.
 	unwantedFn func() bool
 
@@ -94,16 +94,16 @@ func newTable[K comparable, V any](cfg Config[K, V], capacity uint64, shards int
 }
 
 // recordAccess records a read or overwrite of n without waiting for any lock.
-func (s *shard[K, V]) recordAccess(n *node.Node[K, V]) Evictions[K, V] {
+func (s *shard[K, V]) recordAccess(n *node.Node[K, V], overwrite bool) Evictions[K, V] {
 	if s.inline != nil {
 		s.inline.InlineAccess(n)
 		return nil
 	}
-	if s.reads.Add(n) != readbuf.Full {
+	if s.reads.Add(n, overwrite) != readbuf.Full {
 		return nil
 	}
 	evs := s.tryDrainReads()
-	s.reads.Add(n)
+	s.reads.Add(n, overwrite)
 	return evs
 }
 
@@ -274,11 +274,16 @@ func (s *shard[K, V]) onEvict(n *node.Node[K, V]) {
 	s.recordEviction(n, it, CauseSize)
 }
 
-// onRead applies a buffered read, unless n was removed or replaced since.
-func (s *shard[K, V]) onRead(n *node.Node[K, V]) {
-	if n.InPolicy() {
-		s.policy.Access(n)
+// onRead applies a buffered read or overwrite, unless n was removed or replaced since.
+func (s *shard[K, V]) onRead(n *node.Node[K, V], overwrite bool) {
+	if !n.InPolicy() {
+		return
 	}
+	if overwrite {
+		s.policy.Update(n, n, s.onEvictFn)
+		return
+	}
+	s.policy.Access(n)
 }
 
 // clear removes every entry. Requires mu.

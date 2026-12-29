@@ -14,12 +14,12 @@ func TestAddThenDrainReturnsEveryAddedEvent(t *testing.T) {
 	added := 0
 	for i := range vals {
 		vals[i] = i
-		if b.Add(&vals[i]) == Added {
+		if b.Add(&vals[i], false) == Added {
 			added++
 		}
 	}
 	seen := map[int]bool{}
-	b.Drain(func(x *int) { seen[*x] = true })
+	b.Drain(func(x *int, _ bool) { seen[*x] = true })
 	if len(seen) != added {
 		t.Fatalf("drained %d events, added %d", len(seen), added)
 	}
@@ -29,27 +29,27 @@ func TestStripeReportsFullWhenSaturated(t *testing.T) {
 	b := New[int]() // starts with a single stripe
 	v := 1
 	for range ringSize {
-		if res := b.Add(&v); res != Added {
+		if res := b.Add(&v, false); res != Added {
 			t.Fatalf("expected Added before saturation, got %v", res)
 		}
 	}
-	if res := b.Add(&v); res != Full {
+	if res := b.Add(&v, false); res != Full {
 		t.Fatalf("expected Full once saturated, got %v", res)
 	}
 
 	n := 0
-	b.Drain(func(*int) { n++ })
+	b.Drain(func(*int, bool) { n++ })
 	if n != ringSize {
 		t.Fatalf("expected %d drained, got %d", ringSize, n)
 	}
-	if res := b.Add(&v); res != Added {
+	if res := b.Add(&v, false); res != Added {
 		t.Fatalf("expected Added after drain, got %v", res)
 	}
 }
 
 func TestDrainOnEmptyBufferIsNoop(t *testing.T) {
 	b := New[int]()
-	b.Drain(func(*int) { t.Fatal("no events expected") })
+	b.Drain(func(*int, bool) { t.Fatal("no events expected") })
 }
 
 func TestConcurrentProducersNeverDuplicateOrInventEvents(t *testing.T) {
@@ -66,7 +66,7 @@ func TestConcurrentProducersNeverDuplicateOrInventEvents(t *testing.T) {
 	var consumer sync.Mutex
 	drain := func() {
 		consumer.Lock()
-		b.Drain(func(x *int64) {
+		b.Drain(func(x *int64, _ bool) {
 			if seen[*x] {
 				t.Errorf("event %d drained twice", *x)
 			}
@@ -80,7 +80,7 @@ func TestConcurrentProducersNeverDuplicateOrInventEvents(t *testing.T) {
 	for p := range producers {
 		wg.Go(func() {
 			for i := range perProducer {
-				switch b.Add(&vals[p*perProducer+i]) {
+				switch b.Add(&vals[p*perProducer+i], false) {
 				case Added:
 					added.Add(1)
 				case Full:
@@ -97,12 +97,34 @@ func TestConcurrentProducersNeverDuplicateOrInventEvents(t *testing.T) {
 	}
 }
 
+func TestDrainTellsReadsFromOverwrites(t *testing.T) {
+	b := New[int]()
+	vals := make([]int, 100)
+	next := 0
+	for i := range vals {
+		vals[i] = i
+		b.Add(&vals[i], i%3 == 0)
+		if i%5 != 4 {
+			continue
+		}
+		b.Drain(func(x *int, overwrite bool) {
+			if *x != next || overwrite != (*x%3 == 0) {
+				t.Fatalf("event %d drained as %d, overwrite %t", next, *x, overwrite)
+			}
+			next++
+		})
+	}
+	if next != len(vals) {
+		t.Fatalf("drained %d events, want %d", next, len(vals))
+	}
+}
+
 func TestSingleProducerNeverGrows(t *testing.T) {
 	b := New[int]()
 	v := 1
 	for range 100_000 {
-		if b.Add(&v) == Full {
-			b.Drain(func(*int) {})
+		if b.Add(&v, false) == Full {
+			b.Drain(func(*int, bool) {})
 		}
 	}
 	if b.Stripes() != 1 {
@@ -133,8 +155,8 @@ func contend(b *Buffer[int]) {
 	for range 4 * runtime.GOMAXPROCS(0) {
 		wg.Go(func() {
 			for range 50_000 {
-				if b.Add(&v) == Full && mu.TryLock() {
-					b.Drain(func(*int) {})
+				if b.Add(&v, false) == Full && mu.TryLock() {
+					b.Drain(func(*int, bool) {})
 					mu.Unlock()
 				}
 			}
@@ -155,8 +177,8 @@ func TestAddDoesNotAllocate(t *testing.T) {
 	b := New[int]()
 	v := 1
 	allocs := testing.AllocsPerRun(1000, func() {
-		if b.Add(&v) == Full {
-			b.Drain(func(*int) {})
+		if b.Add(&v, false) == Full {
+			b.Drain(func(*int, bool) {})
 		}
 	})
 	if allocs != 0 {
@@ -170,8 +192,8 @@ func BenchmarkAddParallel(b *testing.B) {
 	var mu sync.Mutex
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if buf.Add(&v) == Full && mu.TryLock() {
-				buf.Drain(func(*int) {})
+			if buf.Add(&v, false) == Full && mu.TryLock() {
+				buf.Drain(func(*int, bool) {})
 				mu.Unlock()
 			}
 		}
@@ -181,9 +203,9 @@ func BenchmarkAddParallel(b *testing.B) {
 func TestDrainWhileStopsBetweenStripes(t *testing.T) {
 	b := New[int]()
 	x := 1
-	b.Add(&x)
+	b.Add(&x, false)
 	n := 0
-	count := func(*int) { n++ }
+	count := func(*int, bool) { n++ }
 	if b.DrainWhile(count, func() bool { return false }); n != 0 {
 		t.Fatalf("drained %d events after being told to stop", n)
 	}

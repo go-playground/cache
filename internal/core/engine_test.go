@@ -761,3 +761,52 @@ func TestOverwritesAloneReclaimExpiredEntries(t *testing.T) {
 		})
 	}
 }
+
+func TestOverwritesDoNotRaiseLFUFrequency(t *testing.T) {
+	oneShard(t)
+	for _, c := range []struct {
+		name  string
+		aging uint64
+		// reads of 1 and overwrites of 2, which must neither make 2 the more popular nor age 1.
+		reads, overwrites int
+	}{
+		{"frequency", 0, 1, 40},
+		{"aging", 10, 3, 40},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := policyCase{"lfu", func(capacity uint64) policy.Policy[int, int] { return lfu.New[int, int](capacity, c.aging) }}
+			e, _ := newEngine(t, p, 2, nil)
+			e.Set(1, 0)
+			e.Set(2, 0)
+			for range c.reads {
+				e.Get(1)
+			}
+			for i := range c.overwrites {
+				e.Set(2, i)
+			}
+			e.Set(3, 0)
+			e.Drain()
+			if e.Get(1).IsNone() || e.Get(2).IsSome() {
+				t.Fatal("overwriting a key protected it from eviction like reading it would")
+			}
+			checkInvariants(t, e)
+		})
+	}
+}
+
+func TestOverwritesRefreshRecency(t *testing.T) {
+	oneShard(t)
+	for _, p := range policies()[:2] {
+		t.Run(p.name, func(t *testing.T) {
+			e, _ := newEngine(t, p, 2, nil)
+			e.Set(1, 0)
+			e.Set(2, 0)
+			e.Set(1, 1)
+			e.Set(3, 0)
+			e.Drain()
+			if e.Get(1).IsNone() || e.Get(2).IsSome() {
+				t.Fatal("overwriting a key did not make it more recently used")
+			}
+		})
+	}
+}

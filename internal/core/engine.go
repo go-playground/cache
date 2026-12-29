@@ -161,7 +161,7 @@ func (e *Engine[K, V]) GetHashed(h uint64, k K) optionext.Option[V] {
 		e.recordMiss()
 		return optionext.None[V]()
 	}
-	e.Notify(s.recordAccess(n))
+	e.Notify(s.recordAccess(n, false))
 	e.recordHit()
 	return optionext.Some(it.Value)
 }
@@ -206,7 +206,7 @@ func (e *Engine[K, V]) SetHashed(h uint64, k K, v V) Evictions[K, V] {
 	it := node.NewItem(v, at)
 	s := e.layout.Load().shard(h)
 	if n := s.table.Get(h, k); n != nil && n.Weight == w && n.Overwrite(it) {
-		return s.recordAccess(n).join(s.trySweep(now))
+		return s.recordAccess(n, true).join(s.trySweep(now))
 	}
 	n := node.FromItem(k, it, h, w)
 	e.fit(w)
