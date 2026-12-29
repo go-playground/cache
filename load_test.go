@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -361,5 +362,39 @@ func TestGetOrLoadSharesUnrelatedErrorsOfACanceledLeader(t *testing.T) {
 				t.Fatalf("waiter got %v, want the leader's error", res)
 			}
 		})
+	}
+}
+
+// TestGetOrLoadForgetsFinishedNaNLoads: a NaN key equals nothing, itself included, so its load cannot be looked up.
+func TestGetOrLoadForgetsFinishedNaNLoads(t *testing.T) {
+	c := tinylfu.New[float64, int](100).Build()
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		c.GetOrLoad(context.Background(), math.NaN(), func(context.Context, float64) resultext.Result[int, error] {
+			close(started)
+			<-release
+			return ok(1)
+		})
+	}()
+	<-started
+	for range 100 {
+		c.GetOrLoad(context.Background(), math.NaN(), func(context.Context, float64) resultext.Result[int, error] {
+			return ok(2)
+		})
+	}
+	if n := cache.Loading(c); n != 1 {
+		t.Errorf("%d loads registered while one is in flight", n)
+	}
+	cache.Drain(c)
+	c.Clear()
+	close(release)
+	<-done
+	if n := cache.Loading(c); n != 0 {
+		t.Errorf("%d loads still registered after all finished", n)
+	}
+	cache.Drain(c)
+	if n := c.Stats().Len; n != 0 {
+		t.Errorf("%d entries stored by a load that Clear invalidated", n)
 	}
 }

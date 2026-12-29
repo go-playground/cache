@@ -81,6 +81,26 @@ type loadShard[K comparable, V any] struct {
 	_     [xruntime.CacheLine]byte
 }
 
+// forget unregisters cl unless a fresh call has replaced it. Requires mu.
+//
+// A key that is or holds a NaN equals nothing, itself included, so its call can neither be found nor deleted by key: the
+// map is rebuilt without it instead.
+func (s *loadShard[K, V]) forget(key K, cl *call[K, V]) {
+	if cur, ok := s.calls[key]; ok {
+		if cur == cl {
+			delete(s.calls, key)
+		}
+		return
+	}
+	kept := make(map[K]*call[K, V], len(s.calls))
+	for k, other := range s.calls {
+		if other != cl {
+			kept[k] = other
+		}
+	}
+	s.calls = kept
+}
+
 type inflight[K comparable, V any] struct {
 	shards []loadShard[K, V]
 	mask   uint64
@@ -217,10 +237,7 @@ func (f *inflight[K, V]) release(e *core.Engine[K, V], s *loadShard[K, V], key K
 		if n != nil && !cl.invalidated {
 			evs, _ = e.InsertIf(cl.expected, n)
 		}
-		// A fresh call may have replaced this invalidated one.
-		if s.calls[key] == cl {
-			delete(s.calls, key)
-		}
+		s.forget(key, cl)
 	}()
 	f.active.Add(-1)
 	close(cl.done)
