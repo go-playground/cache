@@ -17,8 +17,7 @@ import (
 
 // Builder configures an LFU cache. Every setting except capacity is optional.
 type Builder[K comparable, V any] struct {
-	cfg        core.Config[K, V]
-	agingEvery uint64
+	cfg core.Config[K, V]
 }
 
 // New returns a builder for an LFU cache holding at most capacity entries.
@@ -40,7 +39,7 @@ func New[K comparable, V any](capacity uint64) *Builder[K, V] {
 // are stored. With a nil weigher it reserves its index up front like New.
 func NewWeighted[K comparable, V any](capacity uint64, weigher cache.Weigher[K, V]) *Builder[K, V] {
 	b := &Builder[K, V]{}
-	b.cfg = core.NewConfig(capacity, weigher, b.newPolicy)
+	b.cfg = core.NewConfig(capacity, weigher, newPolicy[K, V](0, capacity))
 	return b
 }
 
@@ -86,7 +85,7 @@ func (b *Builder[K, V]) RecordStats() *Builder[K, V] {
 // With aging, every entry's read count is halved after each `every` reads, so entries popular in the past gradually
 // lose their advantage to entries popular now. 0 disables aging, which is the default.
 func (b *Builder[K, V]) Aging(every uint64) *Builder[K, V] {
-	b.agingEvery = every
+	b.cfg.SetPolicy(newPolicy[K, V](every, b.cfg.Capacity()))
 	return b
 }
 
@@ -95,8 +94,12 @@ func (b *Builder[K, V]) Build() *cache.Cache[K, V] {
 	return cache.New(b.cfg)
 }
 
-func (b *Builder[K, V]) newPolicy(capacity uint64) policy.Policy[K, V] {
-	return plfu.New[K, V](capacity, agingShare(b.agingEvery, capacity, b.cfg.Capacity()))
+// newPolicy returns a constructor of policies which each manage part of a cache of capacity whole, aging it every so many
+// reads of the whole cache.
+func newPolicy[K comparable, V any](every, whole uint64) func(capacity uint64) policy.Policy[K, V] {
+	return func(capacity uint64) policy.Policy[K, V] {
+		return plfu.New[K, V](capacity, agingShare(every, capacity, whole))
+	}
 }
 
 // agingShare scales every, a number of reads of the whole cache, to a policy that manages only part of its capacity and

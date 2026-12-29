@@ -17,9 +17,8 @@ import (
 
 // Builder configures a W-TinyLFU cache. Every setting except capacity is optional.
 type Builder[K comparable, V any] struct {
-	cfg         core.Config[K, V]
-	fixedWindow bool
-	weighted    bool
+	cfg      core.Config[K, V]
+	weighted bool
 }
 
 // New returns a builder for a W-TinyLFU cache holding at most capacity entries.
@@ -41,7 +40,7 @@ func New[K comparable, V any](capacity uint64) *Builder[K, V] {
 // are stored. With a nil weigher it reserves its index up front like New.
 func NewWeighted[K comparable, V any](capacity uint64, weigher cache.Weigher[K, V]) *Builder[K, V] {
 	b := &Builder[K, V]{weighted: weigher != nil}
-	b.cfg = core.NewConfig(capacity, weigher, b.newPolicy)
+	b.cfg = core.NewConfig(capacity, weigher, newPolicy[K, V](b.weighted, true))
 	return b
 }
 
@@ -85,7 +84,7 @@ func (b *Builder[K, V]) RecordStats() *Builder[K, V] {
 // Adaptive enables or disables hill-climbing adjustment of the admission window size. Enabled by default; disabling
 // fixes the window at 1% of capacity, which makes eviction deterministic for tests.
 func (b *Builder[K, V]) Adaptive(enabled bool) *Builder[K, V] {
-	b.fixedWindow = !enabled
+	b.cfg.SetPolicy(newPolicy[K, V](b.weighted, enabled))
 	return b
 }
 
@@ -94,9 +93,11 @@ func (b *Builder[K, V]) Build() *cache.Cache[K, V] {
 	return cache.New(b.cfg)
 }
 
-func (b *Builder[K, V]) newPolicy(capacity uint64) policy.Policy[K, V] {
-	if b.weighted {
-		return ptinylfu.NewWeighted[K, V](capacity, !b.fixedWindow)
+func newPolicy[K comparable, V any](weighted, adaptive bool) func(capacity uint64) policy.Policy[K, V] {
+	return func(capacity uint64) policy.Policy[K, V] {
+		if weighted {
+			return ptinylfu.NewWeighted[K, V](capacity, adaptive)
+		}
+		return ptinylfu.New[K, V](capacity, adaptive)
 	}
-	return ptinylfu.New[K, V](capacity, !b.fixedWindow)
 }

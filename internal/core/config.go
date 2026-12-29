@@ -52,6 +52,15 @@ func NewConfig[K comparable, V any](capacity uint64, weigher func(K, V) uint32, 
 	return Config[K, V]{capacity: capacity, weigher: weigher, newPolicy: newPolicy}
 }
 
+// SetPolicy replaces the policy given to NewConfig. Engines call newPolicy whenever they merge shards, so it must not
+// depend on anything that may change later, such as a builder. It does nothing to a Config not made by NewConfig, which
+// stays unusable.
+func (c *Config[K, V]) SetPolicy(newPolicy func(capacity uint64) policy.Policy[K, V]) {
+	if c.newPolicy != nil {
+		c.newPolicy = newPolicy
+	}
+}
+
 // Capacity returns the capacity of the whole cache, of which each policy may manage only a part.
 func (c *Config[K, V]) Capacity() uint64 {
 	return c.capacity
